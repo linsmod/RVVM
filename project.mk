@@ -778,7 +778,13 @@ override SYSTEM_PACKER    ?= python $(CURDIR)/tools/pack_system.py
 # curl by hostname (eventfd2 + F_SETFL on socket anchors were fixed for it), and
 # python3 running code and importing sqlite3/ssl (rt_sigprocmask used to overflow
 # its 8-byte oldset into the guest stack canary). See docs/task-guest-syspkgs.md.
-override SYS_PKGS        ?= sqlite,curl,python3
+#
+# ca-certificates is named explicitly: curl only pulls ca-certificates-bundle,
+# which is the pre-generated /etc/ssl/certs/ca-certificates.crt and has no
+# /usr/share/ca-certificates/mozilla/*.crt. A guest that needs to add its own
+# CA (a proxy, or a local HTTPS endpoint) needs the full package's PEM files
+# and update-ca-certificates, not just the bundle.
+override SYS_PKGS        ?= sqlite,curl,python3,ca-certificates
 override SYS_PKG_CACHE   := $(BUNDLE_DIR)/.apkcache
 
 override APPS_PACKER     ?= python $(CURDIR)/tools/pack_apps.py

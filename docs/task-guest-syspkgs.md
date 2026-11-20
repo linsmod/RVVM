@@ -78,7 +78,7 @@ us stop <port>; POST /api/instances/<port>/start; sqlite3 /persist/d.db "select 
    （此前 c3d2f2d 声称的 sigaltstack/SA_ONSTACK 生效没有真正被测到：那次只验证了
    syscall 返回 0，栈从未安装。）
 
-三个原模拟器缺口都已修好，默认 `SYS_PKGS` 恢复为 `sqlite,curl,python3`。
+三个原模拟器缺口都已修好，默认 `SYS_PKGS` 为 `sqlite,curl,python3,ca-certificates`。
 
 ## 6. 恢复点
 
@@ -91,8 +91,30 @@ us stop <port>; POST /api/instances/<port>/start; sqlite3 /persist/d.db "select 
 | c-ares DNS（F_SETFL on socket anchor） | 完成；`curl http://example.com/` → 200 |
 | python3 a_crash（rt_sigprocmask 8→16 字节溢出） | 完成；python3 跑代码、import、/persist 上写库全通过 |
 | sigaltstack / SA_ONSTACK / faulthandler | 完成；C 探针确认 SA_ONSTACK 帧落在备用栈；`-X faulthandler` 下 `import _ctypes` 通过 |
+| 证书解包截断 + Mozilla 证书集缺失 | 完成；见 §7 |
 
-## 6. 默认集合
+## 7. 证书链修复（2026-11-20）
 
-`project.mk` 的 `SYS_PKGS ?= sqlite,curl,python3`；`--pkgs` 依赖解析与缓存见 §3。
+现象：`pack_system.py` 打出的 `system.tar.gz` 里 `etc/ssl/certs/ca-certificates.crt` 是完整的 178791 字节，
+但 23:00 之后新建的 per-instance root 里同一文件是 0 字节；同时 tar 里没有
+`usr/share/ca-certificates/mozilla/*.crt`。guest 内 HTTPS 全部不可用。
+
+根因有两层：
+
+- `vp_rootfs.c` 的 `rootfs_extract_link()` 把 tar 符号链接物化成宿主硬链接。base 层先建了
+  `etc/ssl/cert.pem -> ca-certificates.crt` 的硬链接；system 层再次处理同一链接时
+  `CreateHardLinkA()` 因目标已存在失败，fallback 的 `fopen(to, "wb")` 经同一个 inode 把
+  `ca-certificates.crt` 截断为 0，再从已清空的目标复制 0 字节回来。
+- `resolve_packages()` 按 `P:`/`p:` 解析依赖，`curl` 只拉到 `ca-certificates-bundle`
+  （预生成 bundle）；带 119 份 Mozilla PEM 和 `update-ca-certificates` 的
+  `ca-certificates` 包不在依赖闭包里。
+
+修法：`rootfs_extract_link()` 遇到宿主侧已存在的链接名直接跳过；默认 `SYS_PKGS` 加入
+`ca-certificates`。验证用独立构建树和全新 root：`ca-certificates.crt`、`cert.pem` 均为
+178791 字节，`usr/share/ca-certificates/mozilla/ACCVRAIZ1.crt` 2772 字节，`update-ca-certificates`
+存在；guest 内 `curl -V` 正常，`https://example.com/` 返回 `HTTP:200`。
+
+## 8. 默认集合
+
+`project.mk` 的 `SYS_PKGS ?= sqlite,curl,python3,ca-certificates`；`--pkgs` 依赖解析与缓存见 §3。
 `make pack-system SYS_PKGS=sqlite` 可只打最小集合。

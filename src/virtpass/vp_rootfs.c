@@ -573,6 +573,23 @@ static bool __attribute__((noinline)) rootfs_extract_link(const char* dest_dir, 
         return false;
     }
 
+    /* A later layer names the same symlink as the base archive did. The first
+     * pass materialized it as a hard link to its target, so it is already here
+     * and already tracks the target's bytes (the file pass rewrote those bytes
+     * through the shared inode). Creating another hard link fails with EEXIST,
+     * and the old fallback - fopen(to, "wb") - then truncates the target
+     * through that same inode before copying zero bytes back. That is how an
+     * intact ca-certificates.crt in the archive became a 0-byte file in every
+     * root provisioned after the system layer gained the package.
+     *
+     * The host-side name of a symlink is only a convenience for shadows that
+     * are not in front of the tree; the guest reads the target through the
+     * shadow index. Leaving an already-present link alone is therefore both
+     * safe and the only operation that cannot truncate its target. */
+    if (stat(link_host, &st) == 0) {
+        return true;
+    }
+
     if (entry->target[0] == '/') {
         if (!rootfs_join(target_host, sizeof(target_host), dest_dir, entry->target)) {
             return false;
