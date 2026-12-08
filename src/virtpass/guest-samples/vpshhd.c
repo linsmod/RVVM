@@ -60,6 +60,8 @@
 #define VP_RUN_DIR    "/run/vpsessiond"
 #define VP_AUTH_PUB   VP_RUN_DIR "/auth.pub"
 #define VP_AUTH_KEYS  "/root/.ssh/authorized_keys"
+#define VP_PERSIST_SCRIPT "/persist/run.sh"
+#define VP_PERSIST_LOG    "/persist/run.log"
 
 /* Children are short-lived by construction (one SSH connection each), so the
  * only thing the listener has to do about them is not leave zombies behind. */
@@ -80,6 +82,55 @@ static void vp_reap(int sig)
                     WEXITSTATUS(status));
         }
     }
+}
+
+/* One boot hook from the instance's durable volume. This runs after the SSH
+ * listener is up, so a slow script cannot keep the supervisor from seeing the
+ * core as ready. The child gets its own log and no copy of the listener; the
+ * existing SIGCHLD reaper collects it like any other child. Calling the script
+ * through /bin/sh avoids depending on the hostfs executable bit, which does
+ * not survive a restart. */
+static void vp_run_persist_script(int listener)
+{
+    pid_t pid;
+
+    if (access(VP_PERSIST_SCRIPT, R_OK) != 0) {
+        return;
+    }
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "vpshhd: cannot fork %s: %s\n", VP_PERSIST_SCRIPT,
+                strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        int null_fd;
+        int log_fd;
+
+        close(listener);
+        null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            if (null_fd > STDIN_FILENO) {
+                close(null_fd);
+            }
+        }
+        log_fd = open(VP_PERSIST_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (log_fd >= 0) {
+            dup2(log_fd, STDOUT_FILENO);
+            dup2(log_fd, STDERR_FILENO);
+            if (log_fd > STDERR_FILENO) {
+                close(log_fd);
+            }
+        }
+        fprintf(stderr, "vpshhd: running %s\n", VP_PERSIST_SCRIPT);
+        execl("/bin/sh", "sh", VP_PERSIST_SCRIPT, (char *) 0);
+        fprintf(stderr, "vpshhd: cannot exec %s: %s\n", VP_PERSIST_SCRIPT,
+                strerror(errno));
+        _exit(127);
+    }
+    fprintf(stderr, "vpshhd: started %s (pid %ld)\n", VP_PERSIST_SCRIPT,
+            (long) pid);
 }
 
 /* Auth mode: when the host drops <session mount>/auth.pub into the run
@@ -296,6 +347,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "vpshhd: listening on %s:%d\n", VP_SSH_ADDR, port);
     vp_report_ready(port);
+    vp_run_persist_script(listener);
 
     for (;;) {
         int conn = accept(listener, 0, 0);
