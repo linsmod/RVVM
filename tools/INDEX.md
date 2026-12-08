@@ -62,6 +62,7 @@ Agent 侧的完整用法（起实例、`us` 各子命令、ssh 的两种拼法�
 |---|---|
 | `pack_apps.py` | 打 `apps.tar.gz`（`apps/<id>.vapp`） |
 | `pack_system.py` | 打 system 层（源 basename → guest 路径）；`--pkgs curl,sqlite,python3` 按 Alpine 镜像的 APKINDEX 解析依赖并把发行版 riscv64 包铺进同一层（`--cache` 落盘，重打不必联网）。默认集合见 `project.mk` 的 `SYS_PKGS` |
+| `pack_sdk.py` | 生成 guest 交叉编译 sysroot（头文件 + pkg-config + 链接名）：`--out <release>/guest-sdk`；链接用的 `.so` 从 `bundle/system.tar.gz` 复制，头文件按 APKINDEX 解析（镜像上已删的版本回退到当前版本并在 `sdk.stamp` 记 `drift`）；`--check --out <dir>` 校验与 bundle 仍匹配。配合 `project.mk` 的 `GUEST_SDK=` 使用 |
 | `install_file.py` | `install -m MODE SRC DST` 的跨平台替代 |
 | `gen_gl_abi.py` | 生成 `include/virtpass/vp_gl.h`、`src/virtpass/vp_gl_stub.c` 与 win32 dispatch 表 |
 | `gen_stub_notimpl.py` | 生成 SDK 的「未实现」桩源码 |

@@ -123,6 +123,33 @@ python tools/supervisor/us.py doctor
 
 退出条件：fast/full 全绿，`us doctor` 在测试 daemon 上 OK，临时进程与目录已清理。
 
+### 给 guest 程序准备第三方库头文件（guest-sdk，2026-12-09）
+
+`zig cc` 只带 musl 自己的头文件，`#include <curl/curl.h>` 或 `<sqlite3.h>` 会直接失败。
+运行时库本来就在 bundle 里（`usr/lib/libcurl.so.4`、`libsqlite3.so.0`），缺的只是编译期的头。
+
+```powershell
+# 生成（默认 curl-dev + sqlite-dev；--cache 复用 bundle 的 apk 缓存，不必重下）
+python tools/pack_sdk.py --out release.test.windows.x86_64/guest-sdk `
+    --cache release.test.windows.x86_64/bundle/.apkcache
+
+# bundle 重打后校验 sysroot 是否仍然匹配
+python tools/pack_sdk.py --check --out release.test.windows.x86_64/guest-sdk
+```
+
+- 链接用的 `libcurl.so` / `libsqlite3.so` 是从 `bundle/system.tar.gz` **复制**的，不是另下一份：
+  链接时记下的 SONAME 必须就是 guest 运行时加载的那个。
+- 头文件按 bundle 同期的 APKINDEX 解析；镜像只保留当前版本，已删的包回退到线上版本并在
+  `sdk.stamp` 记 `drift`（2026-12-09 实测：openssl-dev 3.5.10、zstd 1.6.0，bundle 是 3.5.9、1.5.7）。
+- 产物约 13 MB，只在宿主侧，**不进 bundle**。
+- 用法：`mingw32-make ... GUEST_SDK=<dir>` 会给所有 guest ELF 加上
+  `-I<dir>/usr/include -L<dir>/usr/lib`；链接这些库的程序必须**动态链接**
+  （bundle 里是 `.so`，没有 `.a`）。pkg-config 用
+  `PKG_CONFIG_LIBDIR=<dir>/usr/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=<dir>`，
+  不要用 `PKG_CONFIG_PATH`（会把宿主 msys64 的 `.pc` 混进来）。
+- 冒烟：`curl_version()` + `sqlite3_libversion()` 编成 riscv64 ELF，在 guest rootfs 里跑，
+  实测输出 `libcurl/8.23.0 ...`、`sqlite=3.53.4`。
+
 ### 用 supervisor 验证构建产物（2026-12-09 实战）
 
 适用：构建了新的 `rvvm_ash` / bundle 要在实例里验证；或改的是 `src/core/rvvm_user*`、

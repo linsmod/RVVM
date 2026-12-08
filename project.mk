@@ -505,6 +505,17 @@ override GUEST_LDFLAGS := $(if $(filter 0,$(GUEST_DEBUG)),-s,)
 override GUEST_CFLAGS := -target riscv64-linux-musl $(GUEST_OPT)\
 	-ffile-prefix-map=$(CURDIR)=/src -fdebug-prefix-map=$(CURDIR)=/src\
 	-I$(INCDIR) -fno-sanitize=undefined
+# Guest SDK (optional): a cross-compile sysroot built by tools/pack_sdk.py -
+# headers plus linker names for libraries the bundle already ships (libcurl,
+# libsqlite3). zig cc only carries musl's own headers, so without this a guest
+# program cannot #include <curl/curl.h>. Point GUEST_SDK at the directory to
+# make it visible to every guest ELF; a program linking one of those libraries
+# must be linked dynamically (the bundle has the .so, not the .a).
+GUEST_SDK ?=
+ifneq ($(strip $(GUEST_SDK)),)
+override GUEST_CFLAGS += -I$(GUEST_SDK)/usr/include
+override GUEST_LDFLAGS += -L$(GUEST_SDK)/usr/lib
+endif
 # Whole guest ABI header directory: listing the headers by hand silently missed
 # vp_aaudio.h / vp_sensor_abi.h, so edits to those never rebuilt a guest.
 override GUEST_HEADS := $(filter %.h,$(call ls_dir,$(INCDIR)/virtpass))
