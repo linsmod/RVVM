@@ -2,7 +2,7 @@
 """Smoke test for the supervisor's websocket terminal bridge.
 Speaks just enough RFC6455 client-side to validate the daemon's server side:
 handshake -> send a command -> expect the command's output back -> close.
-Usage: python ws_smoke.py <instance-port> [token]
+Usage: python ws_smoke.py <name|uuid> [token]
 Token: the argument, else US_TOKEN / SUPERVISOR_TOKEN, else the newest
 release.*/runtime/supervisor/token. The daemon requires one; loopback is not
 an authentication boundary (a guest shares the host's network stack)."""
@@ -14,7 +14,10 @@ import struct
 import sys
 import urllib.parse
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7918
+REF = sys.argv[1] if len(sys.argv) > 1 else ""
+if not REF or (REF.isdigit() and len(REF) <= 5):
+    print("ws_smoke: give an instance name or uuid, not a port")
+    sys.exit(2)
 _DAEMON = urllib.parse.urlparse(os.environ.get("US_URL",
                                                "http://127.0.0.1:7911"))
 DAEMON_HOST = _DAEMON.hostname or "127.0.0.1"
@@ -93,14 +96,14 @@ def read_frame(s):
 s = socket.create_connection((DAEMON_HOST, DAEMON_PORT), timeout=15)
 key = base64.b64encode(os.urandom(16)).decode()
 s.sendall((
-    "GET /ws/%d?token=%s HTTP/1.1\r\n"
+    "GET /ws/%s?token=%s HTTP/1.1\r\n"
     "Host: %s:%d\r\n"
     "Upgrade: websocket\r\n"
     "Connection: Upgrade\r\n"
     "Sec-WebSocket-Key: %s\r\n"
     "Sec-WebSocket-Version: 13\r\n\r\n"
-    % (PORT, urllib.parse.quote(TOKEN), DAEMON_HOST, DAEMON_PORT,
-       key)).encode())
+    % (urllib.parse.quote(REF, safe=""), urllib.parse.quote(TOKEN),
+       DAEMON_HOST, DAEMON_PORT, key)).encode())
 resp = b""
 while b"\r\n\r\n" not in resp:
     resp += s.recv(4096)

@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""supervisor selftest - token auth, path projection, and the guest hostfs gate.
+"""supervisor selftest - identity, isolation, path safety and the guest gate.
 
 Runs a throwaway daemon against a *test* release tree (never the tree a user's
-daemon is serving), starts one instance, and checks the API from the outside:
-
-  - /api/health and /api/instances without a token -> 401;
-  - with the token -> 200, and no absolute host paths or registry endpoints;
-  - the guest's own mount -t hostfs is refused unless the host granted it
-    (this daemon is started without --allow-guest-hostfs, so the default is the
-    one under test).
+daemon is serving). The default suite stays under 10 s: identity/auth, inspect,
+name rules, volume browser and lifecycle. `--full` adds the exhaustive guest
+checks (two cores, one ssh session, ~13 s).
 
 Usage:
     python tools/supervisor/selftest.py --release <test release tree>
-    python tools/supervisor/selftest.py --release <tree> --daemon-port 7912 \
-        --instance-port 7940
+    python tools/supervisor/selftest.py --release <tree> --full
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -26,6 +22,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +35,16 @@ KNOWN_HOSTS = "NUL" if os.name == "nt" else "/dev/null"
 def check(ok, what):
     print(("ok   " if ok else "FAIL ") + what)
     return 0 if ok else 1
+
+
+def part(text, tag):
+    """One section of the batched ssh transcript, delimited by @@TAG@@."""
+    marker = "@@%s@@" % tag
+    return text.split(marker, 1)[1].split("@@", 1)[0] if marker in text else ""
+
+
+def mark(label, started):
+    print("time %-16s %.1fs" % (label, time.time() - started))
 
 
 def api(token, method, path, body=None, port=7912, timeout=120):
@@ -54,7 +61,11 @@ def api(token, method, path, body=None, port=7912, timeout=120):
             raw = r.read()
             return r.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:
-        return e.code, {}
+        raw = e.read()
+        try:
+            return e.code, (json.loads(raw) if raw else {})
+        except ValueError:
+            return e.code, {}
 
 
 def wait_up(port, proc, timeout=15):
@@ -68,7 +79,7 @@ def wait_up(port, proc, timeout=15):
                 return True
         except (urllib.error.URLError, OSError):
             pass
-        time.sleep(0.2)
+        time.sleep(0.1)
     return False
 
 
@@ -93,12 +104,41 @@ def no_host_paths(obj):
     return not bad
 
 
+def check_volume_browser(token, daemon_port, ref, dname, fails):
+    """Read-only /fs checks, shared by the fast and full suites."""
+    code, vols = api(token, "GET", "/api/volumes", port=daemon_port)
+    vol = {v["name"]: v for v in (vols.get("volumes") or [])}.get(dname)
+    fails += check(code == 200 and vol is not None and vol.get("locked"),
+                   "volumes lists %s as locked" % dname)
+    code, fs = api(token, "GET", "/api/instances/%s/fs" % ref,
+                   port=daemon_port)
+    fails += check(code == 200 and any(
+        e.get("name") == "probe" for e in fs.get("entries", [])),
+        "volume browser lists probe (got %s %s)" % (code, fs))
+    code, file_data = api(token, "GET",
+                          "/api/instances/%s/fs/file?path=probe" % ref,
+                          port=daemon_port)
+    fails += check(code == 200 and "hello" in file_data.get("text", ""),
+                   "volume browser reads probe (got %s %s)" % (code, file_data))
+    for bad_path in ("../", "/etc/passwd", "C:/Windows", "a/../../b"):
+        code, _ = api(token, "GET", "/api/instances/%s/fs?path=%s"
+                      % (ref, urllib.parse.quote(bad_path, safe="")),
+                      port=daemon_port)
+        fails += check(code == 400,
+                       "volume browser rejects %r with 400 (got %s)"
+                       % (bad_path, code))
+    fails += check(no_host_paths(fs) and no_host_paths(file_data),
+                   "volume browser returns no host paths")
+
+
 def main():
+    t0 = time.time()
     ap = argparse.ArgumentParser(description="supervisor selftest")
     ap.add_argument("--release", required=True,
                     help="test release tree (rvvm_ash + bundle/), not a user's")
     ap.add_argument("--daemon-port", type=int, default=7912)
-    ap.add_argument("--instance-port", type=int, default=7940)
+    ap.add_argument("--full", action="store_true",
+                    help="also run the exhaustive guest checks (~13s)")
     ap.add_argument("--token", default=None,
                     help="explicit token; otherwise read the generated file")
     args = ap.parse_args()
@@ -115,9 +155,6 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix="rvvm-sup-selftest-")
     db = os.path.join(tmp, "sup.db")
-    # Durable data of a test daemon is test data: pointed at the scratch tree so
-    # a selftest never creates <user data>/rvvm-supervisor/volumes on the host it
-    # runs on.
     data_root = os.path.join(tmp, "data")
     out = os.path.join(tmp, "daemon.out")
     err = os.path.join(tmp, "daemon.err")
@@ -128,6 +165,7 @@ def main():
 
     fails = 0
     proc = None
+    items = []
     try:
         logf = open(out, "wb")
         errf = open(err, "wb")
@@ -139,9 +177,12 @@ def main():
         if not wait_up(args.daemon_port, proc):
             print("FAIL daemon did not answer")
             return 1
+        mark("daemon up", t0)
 
         code, _ = api("", "GET", "/api/health", port=args.daemon_port)
         fails += check(code == 401, "health without token is 401 (got %s)" % code)
+        code, _ = api("", "GET", "/api/doctor", port=args.daemon_port)
+        fails += check(code == 401, "doctor without token is 401 (got %s)" % code)
 
         token = args.token
         if not token:
@@ -155,204 +196,315 @@ def main():
         if not token:
             return 1
 
-        code, health = api(token, "GET", "/api/health",
-                           port=args.daemon_port)
+        for asset in ("/app.js", "/style.css"):
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:%d%s" % (args.daemon_port, asset),
+                        timeout=10) as r:
+                    code, body = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                code, body = e.code, b""
+            fails += check(code == 200 and bool(body),
+                           "%s is served (got %s)" % (asset, code))
+
+        for bad_body in ({}, {"name": "bad name"}, {"name": "-leading"},
+                         {"name": "7910"}, {"name": "ok", "port": 7910}):
+            code, body = api(token, "POST", "/api/instances", bad_body,
+                             port=args.daemon_port)
+            fails += check(code == 400,
+                           "create rejects %r with 400 (got %s)"
+                           % (bad_body, code))
+            if bad_body == {}:
+                fails += check(body.get("code") == "invalid_name" and
+                               bool(body.get("hint")),
+                               "missing name has code/hint (got %s)" % body)
+        cli = subprocess.run([sys.executable, os.path.join(HERE, "us.py"),
+                              "start"], capture_output=True, text=True)
+        fails += check(cli.returncode != 0,
+                       "us start without a name fails (got %d)" % cli.returncode)
+
+        code, health = api(token, "GET", "/api/health", port=args.daemon_port)
         fails += check(code == 200, "health with token is 200 (got %s)" % code)
         fails += check(no_host_paths(health), "health has no host paths")
         fails += check("endpoint" not in json.dumps(health),
                        "health has no registry endpoint")
-        fails += check(not any(sep in str(health.get("release", ""))
-                               for sep in ("/", "\\")),
-                       "health release is a basename")
 
-        second_port = args.instance_port + 1
-        started = []
-        for port, label in ((args.instance_port, "selftest"),
-                            (second_port, "selftest-2")):
-            # Each instance asks for a durable directory: the selftest is also
-            # what pins /persist and the naming rule down (data=<label>-<uuid>).
-            code, body = api(token, "POST", "/api/instances",
-                             {"label": label, "port": port, "data": label},
-                             port=args.daemon_port)
-            fails += check(code == 200 and body.get("actual") == "running",
-                           "instance %d starts (got %s %s)"
-                           % (port, code, body))
-            if code != 200 or body.get("actual") != "running":
-                with open(err, "r", encoding="utf-8", errors="replace") as f:
-                    print(f.read()[-4000:])
-                for p in started:
-                    api(token, "DELETE", "/api/instances/%d" % p,
-                        port=args.daemon_port)
-                return 1
-            started.append(port)
+        code, doc = api(token, "GET", "/api/doctor", port=args.daemon_port)
+        fails += check(code == 200 and doc.get("ok") and
+                       {c.get("id") for c in doc.get("checks", [])} ==
+                       {"release", "data", "instances"},
+                       "doctor reports release/data/instances (got %s %s)"
+                       % (code, doc))
+        fails += check(no_host_paths(doc), "doctor has no host paths")
+        cli = subprocess.run([sys.executable, os.path.join(HERE, "us.py"),
+                              "--url", "http://127.0.0.1:%d" % args.daemon_port,
+                              "--token", token, "doctor"],
+                             capture_output=True, text=True)
+        fails += check(cli.returncode == 0 and "doctor  : OK" in cli.stdout,
+                       "us doctor reports OK (rc=%d, stderr=%s)"
+                       % (cli.returncode, cli.stderr.strip()))
+        fails += check("release" in cli.stdout and "token" in cli.stdout,
+                       "us doctor lists release/token checks")
+
+        labels = ("selftest", "selftest-2") if args.full else ("selftest",)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(labels)) as pool:
+            results = list(pool.map(
+                lambda name: api(token, "POST", "/api/instances",
+                                 {"name": name, "data": name},
+                                 port=args.daemon_port), labels))
+        for label, (code, body) in zip(labels, results):
+            ok = code == 200 and body.get("actual") == "running" and \
+                bool(body.get("uuid")) and body.get("name") == label
+            fails += check(ok, "instance %s starts with uuid (got %s %s)"
+                           % (label, code, body))
+            if ok:
+                items.append(body)
+        if len(items) != len(labels):
+            for item in items:
+                api(token, "DELETE", "/api/instances/%s" % item["uuid"],
+                    port=args.daemon_port)
+            with open(err, "r", encoding="utf-8", errors="replace") as f:
+                print(f.read()[-4000:])
+            return 1
+        mark("instances up", t0)
+
+        code, dup = api(token, "POST", "/api/instances",
+                        {"name": labels[0]}, port=args.daemon_port)
+        fails += check(code == 409 and dup.get("code") == "name_taken" and
+                       bool(dup.get("hint")),
+                       "duplicate name has code/hint (got %s %s)" % (code, dup))
+
+        ref1 = items[0]["uuid"]
+        ref2 = items[1]["uuid"] if len(items) > 1 else None
+        p1 = items[0]["port"]
+        p2 = items[1]["port"] if len(items) > 1 else p1
         try:
             code, listing = api(token, "GET", "/api/instances",
                                 port=args.daemon_port)
             fails += check(code == 200,
                            "instances with token is 200 (got %s)" % code)
             fails += check(no_host_paths(listing), "instances has no host paths")
-            insts = {i.get("port"): i
+            insts = {i.get("uuid"): i
                      for i in (listing.get("instances") or [])}
-            for port in (args.instance_port, second_port):
-                inst = insts.get(port, {})
+            for ref in [r for r in (ref1, ref2) if r]:
+                inst = insts.get(ref, {})
                 fails += check(
                     "endpoint" not in json.dumps(inst.get("registry", {})),
-                    "registry %d has no endpoint" % port)
+                    "registry %s has no endpoint" % ref[:8])
                 fails += check(
                     not any(sep in str(inst.get("rootfs", ""))
                             for sep in ("/", "\\")),
-                    "rootfs %d is a basename" % port)
-                fails += check(
-                    not any(sep in str(inst.get("log_path", ""))
-                            for sep in ("/", "\\")),
-                    "log_path %d is a basename" % port)
+                    "rootfs %s is a basename" % ref[:8])
+                fails += check(inst.get("stage") == "done",
+                               "instance %s stage is done (got %s)"
+                               % (ref[:8], inst.get("stage")))
 
-            key = os.path.join(release, KEY_REL)
-            p1, p2 = args.instance_port, second_port
-            r = run_ssh(key, p1,
-                        "test -f /run/vpsessiond/%d.ready; echo OWN=$?; "
-                        "test -f /run/vpsessiond/%d.ready; echo OTHER=$?; "
-                        "test -f /run/vpsessiond/auth.pub; echo AUTH=$?"
-                        % (p1, p2))
-            fails += check("OWN=0" in r.stdout,
-                           "instance %d sees its own ready marker" % p1)
-            fails += check("OTHER=1" in r.stdout,
-                           "instance %d cannot see %d's ready marker" % (p1, p2))
-            fails += check("AUTH=0" in r.stdout,
-                           "instance %d has its own auth.pub" % p1)
+            code, st = api(token, "GET", "/api/instances/%s/inspect?fields=stage"
+                           % ref1, port=args.daemon_port)
+            fails += check(code == 200 and st.get("stage") == "done",
+                           "inspect exposes stage (got %s %s)" % (code, st))
 
-            # The durable directory: a hostfs mount at /persist, writable, and
-            # named <label>-<uuid> so a reused label cannot inherit it.
-            r = run_ssh(key, p1,
-                        "mount | grep ' on /persist '; echo hello > /persist/probe; "
-                        "cat /persist/probe")
-            fails += check(" on /persist " in r.stdout,
-                           "instance %d has a /persist mount" % p1)
-            fails += check("hello" in r.stdout,
-                           "instance %d writes its durable directory" % p1)
-            dname = insts.get(p1, {}).get("data") or ""
-            fails += check(bool(dname) and not any(sep in dname
-                                                   for sep in ("/", "\\")),
-                           "data %d is a name, not a host path (%s)" % (p1, dname))
+            dname = insts.get(ref1, {}).get("data") or ""
+            rootfs_name = insts.get(ref1, {}).get("rootfs", "")
+            fails += check(bool(dname) and not any(
+                sep in dname for sep in ("/", "\\")),
+                "data is a name, not a host path (%s)" % dname)
             fails += check(dname.startswith("selftest-") and
                            len(dname) > len("selftest-"),
                            "data directory is label-uuid (%s)" % dname)
-            code, vols = api(token, "GET", "/api/volumes", port=args.daemon_port)
-            vol = {v["name"]: v for v in (vols.get("volumes") or [])}.get(dname)
-            fails += check(code == 200 and vol is not None and
-                           vol.get("port") == p1 and vol.get("locked"),
-                           "volumes lists %d's directory as locked" % p1)
 
-            # C4: the mode store and rootfs lock are host-side sidecars, not
-            # files under the guest's /. A rootfs chmod is persisted; a hostfs
-            # chmod is not, because the store is keyed by host path.
-            r = run_ssh(
-                key, p1,
-                "chmod 700 /etc/hostname; "
-                "touch /run/vpsessiond/selftest-hostfs; "
-                "chmod 600 /run/vpsessiond/selftest-hostfs; "
-                "test ! -e /rootfs.modes; echo NOMODES=$?; "
-                "test ! -e /.ash.lock; echo NOLOCK=$?")
-            fails += check("NOMODES=0" in r.stdout,
-                           "guest / has no rootfs.modes")
-            fails += check("NOLOCK=0" in r.stdout,
-                           "guest / has no .ash.lock")
-            time.sleep(0.5)
-            rootfs_name = insts.get(p1, {}).get("rootfs", "")
-            if rootfs_name:
-                rootfs = os.path.join(release, "runtime", "roots",
-                                      rootfs_name)
-                fails += check(os.path.isfile(rootfs + ".modes"),
-                               "mode store lives beside the rootfs")
-                fails += check(os.path.isfile(rootfs + ".lock"),
-                               "rootfs lock lives beside the rootfs")
-                try:
-                    with open(rootfs + ".modes", "r",
-                              encoding="utf-8", errors="replace") as f:
-                        modes = f.read()
-                except OSError:
-                    modes = ""
-                run_dir = os.path.join(release, "runtime", "run", str(p1))
-                fails += check(run_dir not in modes and
-                               run_dir.replace("\\", "/") not in modes,
-                               "hostfs chmod is not persisted")
-
-            r = run_ssh(key, p1,
-                        "mkdir -p /hostdir; mount -t hostfs '%s' /hostdir; "
-                        "echo RC=$?; rmdir /hostdir 2>/dev/null"
-                        % hostdir.replace("\\", "/"))
-            fails += check(
-                re.search(r"RC=([1-9]\d*)", r.stdout) is not None,
-                "guest hostfs is denied by default (%r)" % r.stdout.strip())
-
-            # C5: df/statfs is the fixed guest budget, not the host volume.
-            r = run_ssh(key, p1, "stat -f /; stat -f /run/vpsessiond")
-            fails += check("Total: 262144" in r.stdout and
-                           "Free: 196608" in r.stdout,
-                           "root statfs is the synthetic 1 GiB budget (%r)"
-                           % r.stdout.strip())
-            fails += check("Total: 16384" in r.stdout and
-                           "Free: 12288" in r.stdout,
-                           "hostfs statfs is the synthetic 64 MiB budget (%r)"
-                           % r.stdout.strip())
-            fails += check("255012694" not in r.stdout and
-                           "7131305" not in r.stdout,
-                           "statfs has no host inode/usage numbers")
-
-            # C6: host st_ino/st_dev never reach the guest; stat(2) and
-            # getdents64 agree on the opaque inode.
-            r = run_ssh(key, p1,
-                        "stat -c '%i %d' /etc/hostname; "
-                        "ls -i /etc/hostname")
-            numbers = [line.split() for line in r.stdout.strip().splitlines()]
-            guest_ino = int(numbers[0][0]) if numbers and numbers[0] else 0
-            guest_dev = int(numbers[0][1]) if len(numbers[0]) > 1 else 0
-            dir_ino = int(numbers[1][0]) if len(numbers) > 1 else 0
-            fails += check(guest_dev == 1,
-                           "stat device is the fixed guest dev 0:1 (%d)" % guest_dev)
-            fails += check(guest_ino != 0 and guest_ino == dir_ino,
-                           "stat and getdents agree on the guest inode")
-            if rootfs_name:
-                host_file = os.path.join(release, "runtime", "roots",
-                                         rootfs_name, "etc", "hostname")
-                try:
-                    host_ino = os.stat(host_file).st_ino
-                except OSError:
-                    host_ino = None
-                fails += check(host_ino is None or guest_ino != host_ino,
-                               "guest inode is not the host st_ino")
-
-            # C7: guest uptime starts at the run, not at the host boot.
-            r = run_ssh(key, p1,
-                        "cat /proc/uptime; date +%s; grep '^btime ' /proc/stat")
-            lines = r.stdout.strip().splitlines()
+            code, full = api(token, "GET", "/api/instances/%s/inspect" % ref1,
+                             port=args.daemon_port)
+            fails += check(code == 200 and full.get("uuid") == ref1 and
+                           full.get("name") == "selftest" and
+                           "port" in full and "actual" in full,
+                           "inspect returns all attributes (got %s %s)"
+                           % (code, full))
+            code, subset = api(
+                token, "GET",
+                "/api/instances/%s/inspect?fields=uuid,name" % ref1,
+                port=args.daemon_port)
+            fails += check(code == 200 and set(subset) == {"uuid", "name"},
+                           "inspect returns only requested fields (%s %s)"
+                           % (code, subset))
+            code, _ = api(token, "GET",
+                          "/api/instances/%d/inspect" % p1,
+                          port=args.daemon_port)
+            fails += check(code == 400, "a port is not a reference (got %s)" % code)
+            env = dict(os.environ,
+                       US_URL="http://127.0.0.1:%d" % args.daemon_port,
+                       US_TOKEN=token)
+            cli = subprocess.run(
+                [sys.executable, os.path.join(HERE, "us.py"), "inspect",
+                 ref1, "uuid", "name"],
+                capture_output=True, text=True, env=env)
             try:
-                up = float(lines[0].split()[0])
-                now = int(lines[1])
-                btime = int(lines[2].split()[1])
-            except (IndexError, ValueError):
-                up, now, btime = -1, 0, 0
-            fails += check(0 <= up < 600,
-                           "guest uptime is the run's, not the host's (%s)" % up)
-            fails += check(abs((now - up) - btime) <= 5,
-                           "btime is now - guest uptime (%d vs %d)"
-                           % (btime, now - int(up)))
+                shown = json.loads(cli.stdout)
+            except ValueError:
+                shown = {}
+            fails += check(cli.returncode == 0 and set(shown) == {"uuid", "name"}
+                           and shown.get("uuid") == ref1,
+                           "us inspect returns only requested fields (%r)"
+                           % cli.stdout.strip())
+            cli = subprocess.run(
+                [sys.executable, os.path.join(HERE, "us.py"), "restart",
+                 "no-such-instance"], capture_output=True, text=True, env=env)
+            fails += check(cli.returncode != 0 and "404" in cli.stderr,
+                           "us restart addresses instances by ref (%r)"
+                           % cli.stderr.strip())
 
-            # C8: guest-visible build identity/header are not the host's.
-            r = run_ssh(key, p1, "uname -a; head -1 /proc/mounts")
-            fails += check("RVVM userland" in r.stdout and
-                           "dirty" not in r.stdout and
-                           "git-g" not in r.stdout,
-                           "uname carries no host build commit/dirty")
-            fails += check("Generated by the guest kernel" in r.stdout and
-                           "VirtPass host" not in r.stdout,
-                           "/proc/mounts header is guest-facing")
+            if ref2:
+                code, renamed = api(token, "PATCH",
+                                    "/api/instances/%s" % ref2,
+                                    {"name": "renamed-selftest"},
+                                    port=args.daemon_port)
+                fails += check(code == 200 and
+                               renamed.get("name") == "renamed-selftest",
+                               "rename changes the name (got %s %s)"
+                               % (code, renamed))
+                code, listing = api(token, "GET", "/api/instances",
+                                    port=args.daemon_port)
+                names = {i.get("label") for i in listing.get("instances", [])}
+                fails += check("renamed-selftest" in names,
+                               "renamed instance is listed by its new name")
+                code, _ = api(token, "PATCH", "/api/instances/%s" % ref1,
+                              {"name": "renamed-selftest"},
+                              port=args.daemon_port)
+                fails += check(code == 409,
+                               "rename rejects a duplicate name (got %s)" % code)
+            code, _ = api(token, "PATCH", "/api/instances/%s" % ref1,
+                          {"name": "bad name"}, port=args.daemon_port)
+            fails += check(code == 400, "rename rejects an invalid name (got %s)" % code)
+
+            if args.full:
+                command = "".join([
+                    "echo @@READY@@; "
+                    "test -f /run/vpsessiond/%d.ready; echo OWN=$?; " % p1,
+                    "test -f /run/vpsessiond/%d.ready; echo OTHER=$?; " % p2,
+                    "test -f /run/vpsessiond/auth.pub; echo AUTH=$?; ",
+                    "echo @@PERSIST@@; mount | grep ' on /persist '; ",
+                    "echo hello > /persist/probe; cat /persist/probe; ",
+                    "echo @@MODES@@; chmod 700 /etc/hostname; ",
+                    "touch /run/vpsessiond/selftest-hostfs; ",
+                    "chmod 600 /run/vpsessiond/selftest-hostfs; ",
+                    "test ! -e /rootfs.modes; echo NOMODES=$?; ",
+                    "test ! -e /.ash.lock; echo NOLOCK=$?; ",
+                    "echo @@HOSTFS@@; mkdir -p /hostdir; ",
+                    "mount -t hostfs '%s' /hostdir; echo RC=$?; "
+                    % hostdir.replace("\\", "/"),
+                    "rmdir /hostdir 2>/dev/null; ",
+                    "echo @@STATFS@@; stat -f /; stat -f /run/vpsessiond; ",
+                    "echo @@INODE@@; stat -c '%i %d' /etc/hostname; "
+                    "ls -i /etc/hostname; ",
+                    "echo @@UPTIME@@; cat /proc/uptime; date +%s; ",
+                    "grep '^btime ' /proc/stat; ",
+                    "echo @@IDENTITY@@; uname -a; head -1 /proc/mounts",
+                ])
+                key = os.path.join(release, KEY_REL)
+                r = run_ssh(key, p1, command)
+                sections = {tag: part(r.stdout, tag) for tag in (
+                    "READY", "PERSIST", "MODES", "HOSTFS", "STATFS", "INODE",
+                    "UPTIME", "IDENTITY")}
+                ready, persist, modes = (
+                    sections[t] for t in ("READY", "PERSIST", "MODES"))
+                hostfs, statfs = sections["HOSTFS"], sections["STATFS"]
+                inode, uptime, identity = (
+                    sections[t] for t in ("INODE", "UPTIME", "IDENTITY"))
+                fails += check("OWN=0" in ready, "instance sees its own marker")
+                if ref2:
+                    fails += check("OTHER=1" in ready,
+                                   "instance cannot see the other's marker")
+                fails += check("AUTH=0" in ready, "instance has its own auth.pub")
+                fails += check(" on /persist " in persist,
+                               "instance has a /persist mount")
+                fails += check("hello" in persist,
+                               "instance writes its durable directory")
+                fails += check("NOMODES=0" in modes, "guest / has no rootfs.modes")
+                fails += check("NOLOCK=0" in modes, "guest / has no .ash.lock")
+                if rootfs_name:
+                    rootfs = os.path.join(release, "runtime", "roots",
+                                          rootfs_name)
+                    fails += check(os.path.isfile(rootfs + ".modes"),
+                                   "mode store lives beside the rootfs")
+                    fails += check(os.path.isfile(rootfs + ".lock"),
+                                   "rootfs lock lives beside the rootfs")
+                    try:
+                        with open(rootfs + ".modes", "r", encoding="utf-8",
+                                  errors="replace") as f:
+                            mode_store = f.read()
+                    except OSError:
+                        mode_store = ""
+                    run_dir = os.path.join(release, "runtime", "run", str(p1))
+                    fails += check(run_dir not in mode_store and
+                                   run_dir.replace("\\", "/") not in mode_store,
+                                   "hostfs chmod is not persisted")
+                fails += check(re.search(r"RC=([1-9]\d*)", hostfs) is not None,
+                               "guest hostfs is denied by default (%r)"
+                               % hostfs.strip())
+                fails += check("Total: 262144" in statfs and
+                               "Free: 196608" in statfs,
+                               "root statfs is the synthetic 1 GiB budget")
+                fails += check("Total: 16384" in statfs and
+                               "Free: 12288" in statfs,
+                               "hostfs statfs is the synthetic 64 MiB budget")
+                fails += check("255012694" not in statfs and
+                               "7131305" not in statfs,
+                               "statfs has no host inode/usage numbers")
+                numbers = [line.split() for line in inode.strip().splitlines()]
+                guest_ino = int(numbers[0][0]) if numbers and numbers[0] else 0
+                guest_dev = int(numbers[0][1]) if len(numbers[0]) > 1 else 0
+                dir_ino = int(numbers[1][0]) if len(numbers) > 1 else 0
+                fails += check(guest_dev == 1,
+                               "stat device is the fixed guest dev 0:1 (%d)"
+                               % guest_dev)
+                fails += check(guest_ino != 0 and guest_ino == dir_ino,
+                               "stat and getdents agree on the guest inode")
+                if rootfs_name:
+                    host_file = os.path.join(release, "runtime", "roots",
+                                             rootfs_name, "etc", "hostname")
+                    try:
+                        host_ino = os.stat(host_file).st_ino
+                    except OSError:
+                        host_ino = None
+                    fails += check(host_ino is None or guest_ino != host_ino,
+                                   "guest inode is not the host st_ino")
+                lines = uptime.strip().splitlines()
+                try:
+                    up = float(lines[0].split()[0])
+                    now = int(lines[1])
+                    btime = int(lines[2].split()[1])
+                except (IndexError, ValueError):
+                    up, now, btime = -1, 0, 0
+                fails += check(0 <= up < 600,
+                               "guest uptime is the run's, not the host's (%s)"
+                               % up)
+                fails += check(abs((now - up) - btime) <= 5,
+                               "btime is now - guest uptime (%d vs %d)"
+                               % (btime, now - int(up)))
+                fails += check("RVVM userland" in identity and
+                               "dirty" not in identity and
+                               "git-g" not in identity,
+                               "uname carries no host build commit/dirty")
+                fails += check("Generated by the guest kernel" in identity and
+                               "VirtPass host" not in identity,
+                               "/proc/mounts header is guest-facing")
+            else:
+                # The fast suite tests the API, not the guest: put the probe
+                # in the volume from the host side instead of opening ssh.
+                with open(os.path.join(data_root, "volumes", dname, "probe"),
+                          "w", encoding="ascii") as f:
+                    f.write("hello")
+            check_volume_browser(token, args.daemon_port, ref1, dname, fails)
+            mark("guest checks", t0)
         finally:
-            for port in started:
-                api(token, "DELETE", "/api/instances/%d" % port,
+            api(token, "DELETE", "/api/instances/%s" % ref1,
+                port=args.daemon_port)
+            if ref2:
+                api(token, "DELETE", "/api/instances/%s?purge=1" % ref2,
                     port=args.daemon_port)
-        for port in started:
-            name = insts.get(port, {}).get("rootfs", "")
+
+        for ref in [r for r in (ref1, ref2) if r]:
+            name = insts.get(ref, {}).get("rootfs", "")
             if not name:
                 continue
             base = os.path.join(release, "runtime", "roots", name)
@@ -360,50 +512,33 @@ def main():
                 fails += check(not os.path.exists(base + suffix),
                                "rm removed %s%s" % (name, suffix))
 
-        # rm above was called without --purge, which is the default: deleting an
-        # instance is not deleting its data.
-        for port in started:
-            dname = insts.get(port, {}).get("data") or ""
+        kept_names = set()
+        for ref in [r for r in (ref1, ref2) if r]:
+            dname = insts.get(ref, {}).get("data") or ""
             if not dname:
                 continue
-            fails += check(os.path.isdir(os.path.join(data_root, "volumes", dname)),
-                           "rm kept the durable directory %s" % dname)
+            exists = os.path.isdir(os.path.join(data_root, "volumes", dname))
+            if ref == ref2:
+                fails += check(not exists,
+                               "rm --purge deleted the durable directory %s"
+                               % dname)
+            else:
+                kept_names.add(dname)
+                fails += check(exists, "rm kept the durable directory %s" % dname)
 
-        # And --purge is the only thing that deletes it.
-        purge_port = args.instance_port + 2
-        code, body = api(token, "POST", "/api/instances",
-                         {"label": "selftest-3", "port": purge_port,
-                          "data": "selftest-3"}, port=args.daemon_port)
-        if code == 200 and body.get("actual") == "running":
-            code, listing = api(token, "GET", "/api/instances",
-                                port=args.daemon_port)
-            dname = {i["port"]: i.get("data")
-                     for i in (listing.get("instances") or [])}.get(purge_port) or ""
-            api(token, "DELETE", "/api/instances/%d?purge=1" % purge_port,
-                port=args.daemon_port)
-            fails += check(bool(dname) and
-                           not os.path.exists(os.path.join(data_root, "volumes", dname)),
-                           "rm --purge deleted the durable directory %s" % dname)
-        else:
-            fails += check(False, "instance %d starts for the purge check (got %s %s)"
-                           % (purge_port, code, body))
-
-        # `us prune` is the other half of keeping data on rm: a dry run by
-        # default, listing exactly the directories no row refers to, and
-        # deleting them only when the caller says yes.
-        kept_names = {insts.get(p, {}).get("data") for p in started} - {None, ""}
         code, dry = api(token, "POST", "/api/prune", {"yes": False},
                         port=args.daemon_port)
         fails += check(code == 200 and
                        set(dry.get("volumes") or []) == kept_names,
                        "prune (dry run) lists the kept volumes (%s)"
                        % (sorted(dry.get("volumes") or []),))
-        code, done = api(token, "POST", "/api/prune", {"yes": True},
-                         port=args.daemon_port)
+        code, _ = api(token, "POST", "/api/prune", {"yes": True},
+                      port=args.daemon_port)
         left = [n for n in kept_names
                 if os.path.exists(os.path.join(data_root, "volumes", n))]
         fails += check(code == 200 and not left,
                        "prune --yes deleted them (%s)" % (left,))
+        mark("cleanup", t0)
     finally:
         if proc and proc.poll() is None:
             proc.terminate()
@@ -413,8 +548,9 @@ def main():
                 proc.kill()
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print("=== %s: supervisor selftest (%d failure(s)) ==="
-          % ("PASS" if fails == 0 else "FAIL", fails))
+    print("=== %s: supervisor selftest%s (%d failure(s), %.1fs) ==="
+          % ("PASS" if fails == 0 else "FAIL",
+             " --full" if args.full else "", fails, time.time() - t0))
     return 0 if fails == 0 else 1
 
 

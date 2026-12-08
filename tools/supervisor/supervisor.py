@@ -43,6 +43,8 @@ READY_FALLBACK_S = 8       # by then a TCP connect may stand in for the marker
                            # (a guest built before vpshhd wrote one)
 STOP_GRACE_S = 10
 EXEC_TIMEOUT_S = 60
+FS_READ_LIMIT = 65536      # inline preview cap; use raw=1 for the whole file
+FS_RAW_LIMIT = 8 * 1024 * 1024
 PORT_BASE = 7910           # 7900 is the dev/test port, instances start above it
 TOKEN_ENV = "SUPERVISOR_TOKEN"
 
@@ -62,6 +64,28 @@ def label_to_hostname(label):
     out = "".join(c if (c.isalnum() or c in "._-") else "-" for c in label.strip())
     out = out.strip(".-")[:63]
     return out or None
+
+
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+INSPECT_FIELDS = ("uuid", "name", "port", "actual", "stage", "desired", "data",
+                  "rootfs", "log_path", "started_at", "stopped_at", "pid",
+                  "tcp", "ssh_ready", "note")
+
+
+def valid_name(name):
+    """A name is an identity (CLI target, guest hostname), not free-form text.
+    Pure digits are refused so a port number can never be mistaken for one."""
+    return isinstance(name, str) and NAME_RE.fullmatch(name) is not None and \
+        name[-1] not in ".-" and not name.isdigit()
+
+
+def require_name(name):
+    if not valid_name(name):
+        raise ApiError(400, "name must be 1-63 chars: [A-Za-z0-9]"
+                            "[A-Za-z0-9._-]*, no leading/trailing . or -",
+                       code="invalid_name",
+                       hint="用字母或数字开头；纯数字会被当成端口，不能用做名字")
+    return name
 
 
 def now_iso():
@@ -85,6 +109,27 @@ def default_data_root():
         base = os.environ.get("XDG_DATA_HOME") or os.path.join(
             os.path.expanduser("~"), ".local", "share")
     return os.path.join(base, "rvvm-supervisor")
+
+
+def stable_db_path(data_root):
+    """State lives beside the data volumes, not inside a replaceable release."""
+    return os.path.join(data_root, "supervisor.db")
+
+
+def migrate_legacy_db(release, target):
+    """One-time move of the old per-release DB into the stable data root."""
+    legacy = os.path.join(release, "runtime", "supervisor", "supervisor.db")
+    if os.path.abspath(legacy) == os.path.abspath(target) or \
+            not os.path.isfile(legacy) or os.path.exists(target):
+        return
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    source = sqlite3.connect(legacy)
+    dest = sqlite3.connect(target)
+    try:
+        source.backup(dest)
+    finally:
+        dest.close()
+        source.close()
 
 
 def volume_slug(label):
@@ -384,6 +429,7 @@ class DB:
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS instances (
             port       INTEGER PRIMARY KEY,
+            uuid       TEXT UNIQUE,
             label      TEXT,
             desired    TEXT NOT NULL,   -- running | stopped
             actual     TEXT NOT NULL,   -- starting | running | failed |
@@ -394,7 +440,9 @@ class DB:
             started_at TEXT,
             stopped_at TEXT,
             log_path   TEXT,
-            note       TEXT
+            note       TEXT,
+            stage      TEXT            -- transient: preparing/core_started/
+                                       -- waiting_ready/done/failed
         );
         CREATE TABLE IF NOT EXISTS events (
             id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -416,10 +464,24 @@ class DB:
         daemon keeps every row and gains the column as NULL."""
         have = {row["name"] for row in
                 self.conn.execute("PRAGMA table_info(instances)")}
-        for column, decl in (("data", "TEXT"),):
+        # SQLite cannot ALTER TABLE ... ADD COLUMN UNIQUE. A fresh table gets
+        # the constraint inline; an old one gets a plain column, generated
+        # values, then a unique index.
+        for column, decl in (("data", "TEXT"), ("uuid", "TEXT"),
+                             ("stage", "TEXT")):
             if column not in have:
                 self.conn.execute("ALTER TABLE instances ADD COLUMN %s %s"
                                   % (column, decl))
+        for row in self.conn.execute(
+                "SELECT port FROM instances WHERE uuid IS NULL OR uuid=''"
+                ).fetchall():
+            self.conn.execute("UPDATE instances SET uuid=? WHERE port=?",
+                              (uuid.uuid4().hex, row["port"]))
+        try:
+            self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS instances_uuid "
+                              "ON instances(uuid)")
+        except sqlite3.IntegrityError:
+            pass
         self.conn.commit()
 
     def event(self, port, kind, detail=""):
@@ -444,6 +506,7 @@ class DB:
         self.conn.commit()
 
     def insert(self, **kw):
+        kw.setdefault("uuid", uuid.uuid4().hex)
         keys = ",".join(kw)
         marks = ",".join("?" for _ in kw)
         self.conn.execute("INSERT INTO instances(" + keys + ") VALUES(" +
@@ -474,6 +537,7 @@ class Supervisor:
         self.release = os.path.abspath(release)
         self.db = db
         self.grace = grace
+        self.port_lock = threading.Lock()
         self.ash = exe_path(self.release, "rvvm_ash")
         self.sup_dir = os.path.join(self.release, "runtime", "supervisor")
         os.makedirs(self.sup_dir, exist_ok=True)
@@ -541,7 +605,7 @@ class Supervisor:
                 if live:
                     if row["actual"] == "starting" or row["pid"] != snap[port]["pid"]:
                         self.db.set(port, actual="running",
-                                    pid=snap[port]["pid"])
+                                    pid=snap[port]["pid"], stage="done")
                     seen.add(port)
                 else:
                     # Starting up? The grace window is the register's own
@@ -553,7 +617,7 @@ class Supervisor:
                         seen.add(port)
                         continue
                     self.db.set(port, actual="crashed", pid=None,
-                                stopped_at=now_iso())
+                                stopped_at=now_iso(), stage="failed")
                     self.db.event(port, "crashed",
                                   "core registry gone or pid dead")
                     self.drop_ready(port)
@@ -562,7 +626,7 @@ class Supervisor:
                     # A stopped record with a live core means someone started
                     # it outside the daemon: report, do not kill.
                     self.db.set(port, actual="orphan",
-                                pid=snap[port]["pid"])
+                                pid=snap[port]["pid"], stage=None)
                     self.db.event(port, "orphan",
                                   "live core outside the daemon")
                     seen.add(port)
@@ -584,7 +648,10 @@ class Supervisor:
                 except OSError:
                     pass
                 continue
-            self.db.insert(port=port, label=None, desired="running",
+            name = "orphan-%d" % port
+            if any((r["label"] or "") == name for r in self.db.instances()):
+                name = "orphan-%s" % uuid.uuid4().hex[:8]
+            self.db.insert(port=port, label=name, desired="running",
                            actual="orphan", rootfs=None, pid=info["pid"],
                            started_at=now_iso(),
                            log_path=self.log_path(port), note=info["shell"])
@@ -686,9 +753,104 @@ class Supervisor:
             out.append(self.public_instance(item))
         return out
 
+    def doctor(self):
+        """Read-only checks with a next step for each problem.
+
+        Safe to run while instances are live: no spawn/kill, no token value and
+        no absolute host paths in the answer (a client may be the guest)."""
+        checks = []
+
+        def add(cid, title, status, detail, hint=""):
+            checks.append({"id": cid, "title": title, "status": status,
+                           "detail": detail, "hint": hint})
+
+        missing = release_missing(self.release)
+        add("release", "release 树",
+            "fail" if missing else "ok",
+            "缺 " + ", ".join(missing) if missing
+            else os.path.basename(self.release) + " 可启动实例",
+            "用 --release 指向完整树，或先构建 bundle" if missing else "")
+
+        writable = os.access(self.volumes_dir, os.W_OK)
+        vols = self.volumes()
+        used = sum(v.get("bytes") or 0 for v in vols)
+        add("data", "数据根",
+            "ok" if writable else "fail",
+            "%d 个卷，占 %.1f MiB（%s）" % (len(vols), used / 1048576.0,
+                                          os.path.basename(self.data_root)),
+            "" if writable else "检查数据根权限，或用 --data-root 指向可写目录")
+
+        rows = self.reconcile()
+        counts = {}
+        for item in rows:
+            counts[item["actual"]] = counts.get(item["actual"], 0) + 1
+        unnamed = sum(1 for item in rows
+                      if not valid_name(item.get("label") or ""))
+        problems = ["%d %s" % (counts[k], k) for k in
+                    ("failed", "crashed", "orphan") if counts.get(k)]
+        if unnamed:
+            problems.append("%d 未命名" % unnamed)
+        add("instances", "实例",
+            "warn" if problems else "ok",
+            ", ".join(problems) if problems
+            else "%d 个实例状态正常" % len(rows),
+            "用 us list 查看；failed/crashed 先看日志，未命名先改名"
+            if problems else "")
+
+        return {"ok": all(c["status"] != "fail" for c in checks),
+                "checks": checks,
+                "summary": {"instances": len(rows), "volumes": len(vols),
+                            "bytes": used}}
+
+    # -- identity ----------------------------------------------------------
+
+    def resolve(self, ref):
+        """Turn a user-facing reference into a row. Ports are never selectors.
+        uuid wins over name; a historical duplicate name requires the uuid."""
+        if not isinstance(ref, str) or not ref.strip():
+            raise ApiError(400, "name or uuid is required")
+        ref = ref.strip()
+        if ref.isdigit() and len(ref) <= 5:
+            raise ApiError(400, "a port number is not an instance reference; "
+                                "use its name or uuid")
+        rows = self.db.instances()
+        for row in rows:
+            if row["uuid"] == ref:
+                return row
+        matches = [r for r in rows if r["label"] == ref]
+        if not matches:
+            raise ApiError(404, "no instance named or uuided %r" % ref)
+        if len(matches) > 1:
+            raise ApiError(409, "name %r matches %d instances; use a uuid"
+                           % (ref, len(matches)))
+        return matches[0]
+
+    def inspect(self, ref, fields=None):
+        row = self.resolve(ref)
+        item = self.public_instance(dict(row))
+        item["name"] = item.pop("label", None)
+        item["tcp"] = tcp_open(row["port"]) if row["actual"] in (
+            "starting", "running") else False
+        item["ssh_ready"] = (row["actual"] == "running" and
+                             self.ready_present(row["port"]))
+        if fields:
+            unknown = [f for f in fields if f not in INSPECT_FIELDS]
+            if unknown:
+                raise ApiError(400, "unknown field(s): %s (available: %s)"
+                               % (", ".join(unknown), ", ".join(INSPECT_FIELDS)))
+            item = {f: item.get(f) for f in fields}
+        else:
+            item = {f: item.get(f) for f in INSPECT_FIELDS}
+        return item
+
     # -- port allocation ---------------------------------------------------
 
     def alloc_port(self, wanted=None):
+        """Serialized: concurrent starts must never reserve the same port."""
+        with self.port_lock:
+            return self._alloc_port_unlocked(wanted)
+
+    def _alloc_port_unlocked(self, wanted=None):
         snap = core_snapshot(self.release)
         if wanted is not None:
             if wanted in snap and snap[wanted]["alive"]:
@@ -779,6 +941,94 @@ class Supervisor:
                         "port": owner.get(name),
                         "locked": os.path.isfile(full + ".lock")})
         return out
+
+    # -- names and files ----------------------------------------------------
+
+    def rename(self, port, name):
+        """Change the identity of an instance. The volume keeps its old basename
+        on purpose: a name change must not look like a change of data owner."""
+        require_name(name)
+        row = self.db.instance(port)
+        if not row:
+            raise ApiError(404, "instance %d not found" % port)
+        for other in self.db.instances():
+            if other["port"] != port and (other["label"] or "") == name and \
+                    other["actual"] in ("starting", "running"):
+                raise ApiError(409, "name %r is already used by port %d"
+                               % (name, other["port"]))
+        self.db.set(port, label=name)
+        self.db.event(port, "rename", "label=%s" % name)
+        return {"port": port, "name": name}
+
+    def volume_dir(self, port):
+        row = self.db.instance(port)
+        if not row or not row["data"]:
+            raise ApiError(404, "instance %d has no data volume" % port)
+        return os.path.realpath(row["data"])
+
+    @staticmethod
+    def volume_path(base, rel):
+        """Resolve a client path strictly inside one volume. Names only cross
+        the API boundary; absolute paths, '..' and symlinks out of the volume
+        are rejected so the browser cannot read the rest of the host."""
+        if not isinstance(rel, str) or "\x00" in rel or "\\" in rel or \
+                rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+            raise ApiError(400, "bad path")
+        parts = [p for p in rel.split("/") if p]
+        if any(p in (".", "..") for p in parts):
+            raise ApiError(400, "bad path")
+        target = os.path.realpath(os.path.join(base, *parts))
+        if target != base and not target.startswith(base + os.sep):
+            raise ApiError(400, "path escapes the volume")
+        return target
+
+    def fs_list(self, port, rel=""):
+        base = self.volume_dir(port)
+        target = self.volume_path(base, rel)
+        if not os.path.isdir(target):
+            raise ApiError(404, "not a directory")
+        entries = []
+        for name in sorted(os.listdir(target)):
+            full = os.path.join(target, name)
+            if os.path.islink(full):
+                continue
+            kind = "dir" if os.path.isdir(full) else "file"
+            try:
+                size = os.path.getsize(full) if kind == "file" else 0
+            except OSError:
+                size = 0
+            entries.append({"name": name, "type": kind, "size": size,
+                            "path": "/".join([p for p in rel.split("/") if p]
+                                             + [name])})
+        return {"path": rel, "entries": entries}
+
+    def fs_read(self, port, rel):
+        base = self.volume_dir(port)
+        target = self.volume_path(base, rel)
+        if os.path.islink(target) or not os.path.isfile(target):
+            raise ApiError(404, "not a file")
+        size = os.path.getsize(target)
+        with open(target, "rb") as f:
+            blob = f.read(FS_READ_LIMIT + 1)
+        truncated = len(blob) > FS_READ_LIMIT
+        try:
+            text = blob[:FS_READ_LIMIT].decode("utf-8")
+            binary = False
+        except UnicodeDecodeError:
+            text = ""
+            binary = True
+        return {"path": rel, "text": text, "binary": binary,
+                "truncated": truncated, "size": size}
+
+    def fs_raw(self, port, rel):
+        base = self.volume_dir(port)
+        target = self.volume_path(base, rel)
+        if os.path.islink(target) or not os.path.isfile(target):
+            raise ApiError(404, "not a file")
+        if os.path.getsize(target) > FS_RAW_LIMIT:
+            raise ApiError(413, "file is larger than %d bytes" % FS_RAW_LIMIT)
+        with open(target, "rb") as f:
+            return os.path.basename(target), f.read()
 
     def prune(self, yes=False):
         """Remove what no instance record refers to.
@@ -882,7 +1132,22 @@ class Supervisor:
         os.makedirs(d, exist_ok=True)
         return d
 
+    def start_result(self, port, actual, pid=None, failure=None):
+        """What a caller needs to confirm and address the new instance."""
+        row = self.db.instance(port)
+        out = {"port": port, "actual": actual, "pid": pid,
+               "name": row["label"] if row else None,
+               "uuid": row["uuid"] if row else None,
+               "data": os.path.basename(row["data"])
+                       if row and row["data"] else None}
+        if actual == "failed":
+            out["failure"] = failure or {
+                "code": "start_failed", "message": "instance did not start",
+                "hint": "用 us logs <name|uuid> 查看该实例的日志"}
+        return out
+
     def start(self, port, label=None, memfs=False, data=None):
+        require_name(label)
         if memfs:
             raise ApiError(400, "memfs mode is broken (guest exits 1); "
                            "see issues/INDEX.md")
@@ -893,7 +1158,10 @@ class Supervisor:
             # its basename: the API answer must not carry a host path.
             raise ApiError(500, "release %s cannot run instances: missing %s"
                            % (os.path.basename(self.release),
-                              ", ".join(missing)))
+                              ", ".join(missing)),
+                           code="release_incomplete",
+                           hint="用 --release 指向含 rvvm_ash 与 "
+                                "bundle/{rootfs,system,apps}.tar.gz 的完整树，或先构建 bundle")
         if label:
             # A label is how a client names an instance ("vm --label web"), so
             # it has to pick exactly one live machine. Rows written before this
@@ -902,7 +1170,9 @@ class Supervisor:
                 if row["port"] != port and (row["label"] or "") == label and \
                         row["actual"] in ("starting", "running"):
                     raise ApiError(409, "label %r is already used by port %d"
-                                   % (label, row["port"]))
+                                   % (label, row["port"]),
+                                   code="name_taken",
+                                   hint="停掉旧实例后用 restart 复用，或换一个名字")
         logp = self.log_path(port)
         rootfs = self.new_rootfs_dir(port)
         # The durable directory. A restart of this instance (same port, row
@@ -923,7 +1193,10 @@ class Supervisor:
             run_dir = self.ensure_run_dir(port)
             self.write_auth_pub(run_dir)
         except OSError:
-            raise ApiError(500, "could not prepare the instance run directory")
+            raise ApiError(500, "could not prepare the instance run directory",
+                           code="run_dir_unwritable",
+                           hint="检查 release 树的 runtime/run/ 是否可写；"
+                                "换一个有写权限的 release 树")
         # Whatever is in this instance's directory belongs to a previous run,
         # never to the one about to boot (the legacy shared marker too).
         self.drop_ready(port)
@@ -968,12 +1241,16 @@ class Supervisor:
             # Nothing is running, so nothing holds the directory.
             self.release_data_dir(data_dir)
             raise ApiError(500, "could not spawn %s: %s"
-                           % (os.path.basename(self.ash), e))
+                           % (os.path.basename(self.ash), e),
+                           code="core_spawn_failed",
+                           hint="确认 release 树完整且 rvvm_ash 可执行；"
+                                "us doctor 可复查")
         try:
             if previous is None:
                 self.db.insert(port=port, label=label, desired="running",
                                actual="starting", rootfs=rootfs, data=data_dir,
-                               pid=None, started_at=now_iso(), log_path=logp)
+                               pid=None, started_at=now_iso(), log_path=logp,
+                               stage="core_started")
             else:
                 # A restart of a row that is already there: an INSERT would
                 # collide on the primary key and the handler below would
@@ -981,7 +1258,8 @@ class Supervisor:
                 self.db.set(port, label=label, desired="running",
                             actual="starting", rootfs=rootfs, data=data_dir,
                             pid=None, started_at=now_iso(), log_path=logp,
-                            stopped_at=None, note=None)
+                            stopped_at=None, note=None,
+                            stage="core_started")
         except Exception:
             # The core is already running; a bookkeeping failure must not
             # orphan it - it would hold the port and its rootfs lock with
@@ -1000,25 +1278,34 @@ class Supervisor:
         self.db.event(port, "start", "rootfs=%s data=%s" % (
             os.path.basename(rootfs),
             os.path.basename(data_dir) if data_dir else "-"))
+        self.db.set(port, stage="waiting_ready")
         started_at = time.time()
         outcome, pid = self.wait_ready(port, started_at, proc.pid)
+        log_name = os.path.basename(logp)
+        log_hint = "用 us logs <name|uuid> 查看 %s 的最近输出" % log_name
         if outcome == "ready":
-            self.db.set(port, actual="running", pid=pid)
+            self.db.set(port, actual="running", pid=pid, stage="done")
             self.db.event(port, "running", "pid=%s, sshd ready" % pid)
-            return {"port": port, "actual": "running", "pid": pid}
+            return self.start_result(port, "running", pid)
         if outcome == "dead":
+            message = "core exited before sshd was ready"
             self.db.set(port, actual="failed", stopped_at=now_iso(),
-                        note="core exited before sshd was ready - see %s"
-                             % os.path.basename(logp))
-            self.db.event(port, "failed", "core exited before sshd was ready")
+                        note="%s - see %s" % (message, log_name),
+                        stage="failed")
+            self.db.event(port, "failed", message)
             self.release_data_dir(data_dir)
-            return {"port": port, "actual": "failed"}
+            return self.start_result(port, "failed", failure={
+                "code": "core_exited", "message": message,
+                "hint": log_hint, "log": log_name})
+        message = "sshd not ready within %ds" % self.grace
         self.db.set(port, actual="failed", stopped_at=now_iso(),
-                    note="sshd not ready within %ds - see %s"
-                         % (self.grace, os.path.basename(logp)))
-        self.db.event(port, "failed", "sshd not ready within %ds" % self.grace)
+                    note="%s - see %s" % (message, log_name),
+                    stage="failed")
+        self.db.event(port, "failed", message)
         self.release_data_dir(data_dir)
-        return {"port": port, "actual": "failed"}
+        return self.start_result(port, "failed", failure={
+            "code": "sshd_timeout", "message": message,
+            "hint": log_hint, "log": log_name})
 
     def stop(self, port):
         row = self.db.instance(port)
@@ -1029,28 +1316,29 @@ class Supervisor:
         deadline = time.time() + STOP_GRACE_S
         gone = False
         while time.time() < deadline:
-            if port not in core_snapshot(self.release):
+            current = core_snapshot(self.release).get(port)
+            if current is None:
                 gone = True
                 break
-            time.sleep(0.3)
-        if not gone:
-            # A terminated core cannot run its own cleanup: the registry file
-            # it would have removed is now stale, and the same reclaim the C
-            # side does before a --serve applies here. A core that is still
-            # genuinely alive after the grace is a real error.
-            still = core_snapshot(self.release).get(port)
-            if still and not still["alive"]:
+            if not current["alive"]:
+                # A killed core cannot remove its own registry file. Reclaim
+                # the stale entry now instead of waiting out the whole grace:
+                # this is the same check reconcile() applies to a dead pid.
                 try:
                     os.remove(os.path.join(cores_dir(self.release),
                                            "%d.core" % port))
                 except OSError:
                     pass
-            elif still:
-                raise ApiError(500, "core on port %d did not release its "
-                               "registration in %ds" % (port, STOP_GRACE_S))
+                gone = True
+                break
+            time.sleep(0.05)
+        if not gone:
+            # Still alive after the grace: a real error, not a stale file.
+            raise ApiError(500, "core on port %d did not release its "
+                           "registration in %ds" % (port, STOP_GRACE_S))
         if row:
             self.db.set(port, desired="stopped", actual="stopped", pid=None,
-                        stopped_at=now_iso())
+                        stopped_at=now_iso(), stage=None)
             # The directory stays; the claim on it does not. A stopped instance
             # must not look like a live writer to the next daemon.
             self.release_data_dir(row["data"])
@@ -1087,11 +1375,35 @@ class Supervisor:
         return lines[-n:]
 
 
+STATUS_CODES = {
+    400: "bad_request", 401: "unauthorized", 404: "not_found",
+    409: "conflict", 413: "too_large", 500: "internal_error",
+    504: "timeout",
+}
+
+
 class ApiError(Exception):
-    def __init__(self, status, message):
+    """An HTTP error with a machine-readable code and a human next step.
+
+    `error` stays for old clients; code/hint are additive so the CLI and the
+    web panel can tell the user what to do instead of just saying "failed"."""
+
+    def __init__(self, status, message, code=None, hint=None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code or STATUS_CODES.get(status, "request_failed")
+        self.hint = hint or ""
+
+    def body(self):
+        out = {"error": self.message, "code": self.code}
+        if self.hint:
+            out["hint"] = self.hint
+        return out
+
+
+def error_payload(status, message, code=None, hint=None):
+    return ApiError(status, message, code, hint).body()
 
 
 # ---------------------------------------------------------------- http
@@ -1123,6 +1435,34 @@ def make_handler(sup, token):
             n = int(self.headers.get("Content-Length") or 0)
             return json.loads(self.rfile.read(n) or b"{}")
 
+        def _send_bytes(self, name, blob):
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "file"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % safe)
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def do_PATCH(self):
+            if not self._authed():
+                return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+            parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
+            body = self._body()
+            try:
+                if parts[:2] == ["api", "instances"] and len(parts) == 3:
+                    port = sup.resolve(parts[2])["port"]
+                    return self._send(200, sup.rename(port, body.get("name")))
+                return self._send(404, error_payload(
+                404, "not found", hint="用 us list 查看可用的 name/uuid"))
+            except (ValueError, IndexError):
+                return self._send(400, error_payload(
+                400, "bad request", hint="检查参数；us --help 查看用法"))
+            except ApiError as e:
+                return self._send(e.status, e.body())
+
         def _ws_terminal(self, port, qs):
             """The web terminal: ws handshake, then a byte pump between the
             browser and a key-authenticated ssh session on the instance.
@@ -1130,7 +1470,9 @@ def make_handler(sup, token):
             key = self.headers.get("Sec-WebSocket-Key")
             if not key or (self.headers.get("Upgrade", "").lower()
                            != "websocket"):
-                return self._send(400, {"error": "websocket upgrade required"})
+                return self._send(400, error_payload(
+                400, "websocket upgrade required",
+                hint="终端由 supervisor 页面自动建立；脚本请用 us exec"))
             accept = base64.b64encode(hashlib.sha1(
                 (key + WS_GUID).encode()).digest()).decode()
             self.connection.sendall(
@@ -1202,6 +1544,15 @@ def make_handler(sup, token):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path.lstrip("/") in WEB_ASSETS:
+                code, ctype, body = serve_asset(path.lstrip("/"))
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path.startswith("/vendor/"):
                 code, ctype, body = serve_vendor(path[len("/vendor/"):])
                 self.send_response(code)
@@ -1217,14 +1568,17 @@ def make_handler(sup, token):
                 qs = urllib.parse.parse_qs(parsed.query)
                 tok = qs.get("token", [""])[0]
                 if not (tok and hmac.compare_digest(tok, token)):
-                    return self._send(401, {"error": "unauthorized"})
+                    return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
                 try:
-                    port = int(path[len("/ws/"):])
-                except ValueError:
-                    return self._send(400, {"error": "bad request"})
+                    port = sup.resolve(urllib.parse.unquote(
+                        path[len("/ws/"):]))["port"]
+                except ApiError as e:
+                    return self._send(e.status, e.body())
                 return self._ws_terminal(port, qs)
             if not self._authed():
-                return self._send(401, {"error": "unauthorized"})
+                return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
             qs = urllib.parse.parse_qs(parsed.query)
             parts = path.strip("/").split("/")
             try:
@@ -1235,24 +1589,45 @@ def make_handler(sup, token):
                         "cores": {p: public_core(info) for p, info in
                                   core_snapshot(sup.release).items()},
                     })
+                if path == "/api/doctor":
+                    return self._send(200, sup.doctor())
                 if path == "/api/instances":
                     return self._send(200, {"instances": sup.reconcile()})
                 if path == "/api/volumes":
                     return self._send(200, {"volumes": sup.volumes()})
+                if len(parts) == 4 and parts[:2] == ["api", "instances"] \
+                        and parts[3] == "inspect":
+                    fields = qs.get("fields", [""])[0]
+                    want = [f for f in fields.split(",") if f] if fields else None
+                    return self._send(200, sup.inspect(parts[2], want))
                 if len(parts) == 4 and parts[0] == "api" and \
                         parts[1] == "instances" and parts[3] == "log":
-                    port = int(parts[2])
+                    port = sup.resolve(parts[2])["port"]
                     n = int(qs.get("tail", ["200"])[0])
                     return self._send(200, {"log": sup.tail_log(port, n)})
-                return self._send(404, {"error": "not found"})
+                if len(parts) in (4, 5) and parts[:2] == ["api", "instances"] \
+                        and parts[3] == "fs":
+                    port = sup.resolve(parts[2])["port"]
+                    rel = qs.get("path", [""])[0]
+                    if len(parts) == 5 and parts[4] == "file":
+                        if qs.get("raw", ["0"])[0].lower() in ("1", "true", "yes"):
+                            name, blob = sup.fs_raw(port, rel)
+                            return self._send_bytes(name, blob)
+                        return self._send(200, sup.fs_read(port, rel))
+                    if len(parts) == 4:
+                        return self._send(200, sup.fs_list(port, rel))
+                return self._send(404, error_payload(
+                404, "not found", hint="用 us list 查看可用的 name/uuid"))
             except (ValueError, IndexError):
-                return self._send(400, {"error": "bad request"})
+                return self._send(400, error_payload(
+                400, "bad request", hint="检查参数；us --help 查看用法"))
             except ApiError as e:
-                return self._send(e.status, {"error": e.message})
+                return self._send(e.status, e.body())
 
         def do_POST(self):
             if not self._authed():
-                return self._send(401, {"error": "unauthorized"})
+                return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
             parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
             body = self._body()
             try:
@@ -1263,48 +1638,60 @@ def make_handler(sup, token):
                     return self._send(200, sup.prune(
                         yes=bool(body.get("yes", False))))
                 if parts[:2] == ["api", "instances"] and len(parts) == 2:
-                    port = sup.alloc_port(body.get("port"))
+                    # Ports are allocated internally; callers address the result
+                    # by name or uuid, never by the number we picked.
+                    if body.get("port") is not None:
+                        raise ApiError(400, "port is allocated internally; "
+                                            "do not pass it")
+                    port = sup.alloc_port()
                     return self._send(200, sup.start(
-                        port, label=body.get("label"),
+                        port, label=body.get("name") or body.get("label"),
                         memfs=bool(body.get("memfs", False)),
                         data=body.get("data")))
                 if parts[:2] == ["api", "instances"] and len(parts) == 4:
-                    port = int(parts[2])
+                    row = sup.resolve(parts[2])
+                    port = row["port"]
                     if parts[3] == "start":
-                        row = sup.db.instance(port)
+                        name = row["label"] if row else None
+                        require_name(name)  # an unnamed row must be renamed first
                         if row:
                             sup.db.set(port, desired="running")
                         # No `data` here on purpose: start() reuses the directory
                         # the row already names, which is what makes this a
                         # restart of the same instance rather than a new one
-                        # under the same label.
-                        return self._send(200, sup.start(
-                            port, label=row["label"] if row else None))
+                        # under the same name.
+                        return self._send(200, sup.start(port, label=name))
                     if parts[3] == "stop":
                         sup.stop(port)
                         return self._send(200, {"port": port,
+                                                "name": row["label"],
+                                                "uuid": row["uuid"],
                                                 "actual": "stopped"})
                     if parts[3] == "exec":
                         cmd = body.get("cmd")
                         if not cmd:
                             raise ApiError(400, "cmd is required")
                         return self._send(200, sup.exec_cmd(port, cmd))
-                return self._send(404, {"error": "not found"})
+                return self._send(404, error_payload(
+                404, "not found", hint="用 us list 查看可用的 name/uuid"))
             except (ValueError, IndexError):
-                return self._send(400, {"error": "bad request"})
+                return self._send(400, error_payload(
+                400, "bad request", hint="检查参数；us --help 查看用法"))
             except ApiError as e:
-                return self._send(e.status, {"error": e.message})
+                return self._send(e.status, e.body())
 
         def do_DELETE(self):
             if not self._authed():
-                return self._send(401, {"error": "unauthorized"})
+                return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
             parsed = urllib.parse.urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             qs = urllib.parse.parse_qs(parsed.query)
             purge = qs.get("purge", ["0"])[0].lower() not in ("0", "", "no", "false")
             try:
                 if parts[:2] == ["api", "instances"] and len(parts) == 3:
-                    port = int(parts[2])
+                    row = sup.resolve(parts[2])
+                    port = row["port"]
                     sup.stop(port)
                     row = sup.db.instance(port)
                     kept = None
@@ -1333,12 +1720,16 @@ def make_handler(sup, token):
                     sup.db.event(port, "deleted",
                                  "data=%s" % ("purged" if purge else (kept or "-")))
                     return self._send(200, {"port": port, "deleted": True,
+                                            "name": row["label"],
+                                            "uuid": row["uuid"],
                                             "data": kept, "purged": purge})
-                return self._send(404, {"error": "not found"})
+                return self._send(404, error_payload(
+                404, "not found", hint="用 us list 查看可用的 name/uuid"))
             except (ValueError, IndexError):
-                return self._send(400, {"error": "bad request"})
+                return self._send(400, error_payload(
+                400, "bad request", hint="检查参数；us --help 查看用法"))
             except ApiError as e:
-                return self._send(e.status, {"error": e.message})
+                return self._send(e.status, e.body())
 
     return Handler
 
@@ -1348,6 +1739,10 @@ VENDOR_FILES = {
     "xterm.js": "application/javascript",
     "xterm.css": "text/css",
     "addon-fit.js": "application/javascript",
+}
+WEB_ASSETS = {
+    "style.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
 }
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -1369,6 +1764,14 @@ def serve_vendor(name):
     path = os.path.join(WEB_DIR, "vendor", name)
     with open(path, "rb") as f:
         return 200, VENDOR_FILES[name], f.read()
+
+
+def serve_asset(name):
+    """Our own css/js. Whitelist only, same reason as the vendor directory."""
+    if name not in WEB_ASSETS:
+        return 404, "text/plain", b"not found"
+    with open(os.path.join(WEB_DIR, name), "rb") as f:
+        return 200, WEB_ASSETS[name], f.read()
 
 
 # ------------------------------------------------------------ websocket (RFC6455
@@ -1413,7 +1816,8 @@ def main():
     ap.add_argument("--release", default=None,
                     help="release tree holding rvvm_ash/vp")
     ap.add_argument("--db", default=None,
-                    help="sqlite path (default <release>/runtime/supervisor)")
+                    help="sqlite path (default <data-root>/supervisor.db; "
+                         "the old per-release DB is migrated once)")
     ap.add_argument("--bind", default="127.0.0.1:7911",
                     help="daemon listen address (default 127.0.0.1:7911)")
     ap.add_argument("--token", default=os.environ.get(TOKEN_ENV, ""),
@@ -1424,10 +1828,14 @@ def main():
     args = ap.parse_args()
 
     release = find_release_dir(args.release)
-    db_path = args.db or os.path.join(release, "runtime", "supervisor",
-                                      "supervisor.db")
+    data_root = os.path.abspath(args.data_root or default_data_root())
+    if args.db:
+        db_path = args.db
+    else:
+        db_path = stable_db_path(data_root)
+        migrate_legacy_db(release, db_path)
     db = DB(db_path)
-    sup = Supervisor(release, db, data_root=args.data_root)
+    sup = Supervisor(release, db, data_root=data_root)
     sup.reconcile()
 
     host, _, port = args.bind.rpartition(":")

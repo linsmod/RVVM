@@ -4,8 +4,8 @@
     vm                          interactive shell (pty: ^C, ^D, window size)
     vm -c "uname -a"            one-shot; the exit code is the guest command's
     vm --list                   what could be connected, and on which port
-    vm --port 7929 -c "ls /"    pick an instance instead of the first one
-    vm --start                  start an instance first if none is running
+    vm --name web -c "ls /"     pick an instance by name or uuid
+    vm --start NAME             start a named instance first if none is running
 
 The transport is the instance's own ssh endpoint, with the key and options the
 daemon uses for `us exec` - no password, no host-key prompt, nothing to paste.
@@ -77,20 +77,14 @@ def reachable(release, port):
         return False
 
 
-def pick_instance(release, inst, wanted_port, wanted_label):
-    if wanted_port is not None and wanted_label is not None:
-        uscli.die("use --port or --label, not both")
-    if wanted_port is not None:
-        match = [i for i in inst if int(i["port"]) == wanted_port]
+def pick_instance(release, inst, wanted_ref):
+    if wanted_ref is not None:
+        match = [i for i in inst if wanted_ref in
+                 (i.get("label"), i.get("uuid"))]
         if not match:
-            uscli.die("no running instance on port %d (see `vm --list`)" % wanted_port)
-        return match[0]
-    if wanted_label is not None:
-        match = [i for i in inst if (i.get("label") or "") == wanted_label]
-        if not match:
-            labels = sorted({i.get("label") for i in inst if i.get("label")})
-            uscli.die("no running instance labelled %r (running labels: %s)"
-                      % (wanted_label, ", ".join(labels) or "none"))
+            names = sorted({i.get("label") for i in inst if i.get("label")})
+            uscli.die("no running instance named/uuided %r (running names: %s)"
+                      % (wanted_ref, ", ".join(names) or "none"))
         if len(match) == 1:
             return match[0]
         # Labels are not unique in the database (a daemon from before the
@@ -98,11 +92,13 @@ def pick_instance(release, inst, wanted_port, wanted_label):
         # say which, rather than failing on an otherwise usable machine.
         for i in match:
             if reachable(release, int(i["port"])):
-                print("vm: %d instances are labelled %r; using port %s"
-                      % (len(match), wanted_label, i["port"]), file=sys.stderr)
+                print("vm: %d instances match %r; using %s (uuid %s)"
+                      % (len(match), wanted_ref, i.get("label"), i.get("uuid")),
+                      file=sys.stderr)
                 return i
-        print("vm: %d instances are labelled %r; none answered a probe, "
-              "using port %s" % (len(match), wanted_label, match[0]["port"]),
+        print("vm: %d instances match %r; none answered a probe, "
+              "using %s (uuid %s)" % (len(match), wanted_ref,
+                                      match[0].get("label"), match[0].get("uuid")),
               file=sys.stderr)
         return match[0]
     if not inst:
@@ -128,8 +124,9 @@ def print_list():
         print("no running instance (start one: us start)")
         return
     for i in inst:
-        print("%-6s %-8s %s" % (i["port"], i.get("started_at") or "-",
-                                i.get("label") or ""))
+        print("%-12s %-34s %-6s %s" % (i.get("label") or "-",
+                                       i.get("uuid") or "-", i["port"],
+                                       i.get("started_at") or "-"))
 
 
 def main():
@@ -139,14 +136,12 @@ def main():
         description="Run a command in / open a shell on a supervisor VM.")
     ap.add_argument("-c", "--command", metavar="CMD",
                     help="run CMD instead of opening a shell")
-    ap.add_argument("-p", "--port", type=int,
-                    help="instance port (default: the lowest running one)")
-    ap.add_argument("-L", "--label", metavar="NAME",
-                    help="pick the instance carrying this label")
+    ap.add_argument("-n", "--name", "-L", "--label", metavar="NAME_OR_UUID",
+                    help="pick an instance by name or uuid (default: first running)")
     ap.add_argument("-l", "--list", action="store_true",
                     help="list running instances and their ports")
-    ap.add_argument("--start", action="store_true",
-                    help="start an instance if none is running")
+    ap.add_argument("--start", metavar="NAME",
+                    help="start an instance with this name if none is running")
     a = ap.parse_args(rest)
 
     if a.list:
@@ -155,23 +150,17 @@ def main():
 
     release = release_dir()
     inst = running_instances()
-    if a.port is not None or a.label is not None:
-        if a.port is not None:
-            inst = [i for i in inst if int(i["port"]) == a.port]
-            if not inst:
-                uscli.die("no running instance on port %d (see `vm --list`)"
-                          % a.port)
-    elif not inst and a.start:
-        _, data = uscli.call("POST", "/api/instances", {"label": None, "port": None})
+    if not inst and a.start:
+        _, data = uscli.call("POST", "/api/instances", {"name": a.start})
         if data.get("actual") != "running":
             uscli.die("could not start an instance (see `us logs %s`)"
-                      % data.get("port", "?"))
+                      % data.get("uuid", "?"))
         inst = running_instances()
     if not inst:
         uscli.die("no running instance - start one with `us start`, "
                   "or use `vm --start`")
 
-    chosen = pick_instance(release, inst, a.port, a.label)
+    chosen = pick_instance(release, inst, a.name)
     port = int(chosen["port"])
     argv = ssh_argv(release, port, pty=a.command is None)
     if a.command is not None:

@@ -44,11 +44,13 @@
 
 | 脚本 | 内容 |
 |---|---|
-| `supervisor/supervisor.py` | userland supervisor daemon：`rvvm_ash --serve` 实例的起停/清单/日志/审计，SQLite 状态机 + reconcile；含 ws 终端桥（stdlib RFC6455 → `ssh -tt`）与实例密钥管理；**持久卷**（`<data-root>/volumes/<label>-<uuid>` → `--data-dir` → guest `/persist`，`<dir>.lock` 单写者，`--data-root` 默认 `%LOCALAPPDATA%\rvvm-supervisor`）。**仅标准库**。API/WS 始终要求 token（无则自动生成到 `runtime/supervisor/token`），API 不回绝对宿主路径。设计与用法见 `../docs/design-userland-supervisor.md` §4.3 |
-| `supervisor/us.py` | 上面的 CLI：`us list/start --data NAME/stop/rm --purge/logs/exec/volumes/prune --yes/health`（thin HTTP client），token 从 flag/env/token 文件解析 |
-| `supervisor/ws_smoke.py` | ws 终端桥冒烟：`python ws_smoke.py <实例端口> [token]`，握手 → 发命令 → 收 pty 回显 → `WS-BRIDGE-OK`；无 token 时退出 2 |
-| `supervisor/selftest.py` | supervisor 安全自测（独立测试 release + 临时 daemon/DB/端口）：无 token 401、有 token 200、API 无绝对宿主路径/endpoint、默认拒绝 guest hostfs；约 10s |
-| `supervisor/vm.py` | `vm`：像 `bash` 一样用实例——`vm` 进交互 shell，`vm -c "cmd"` 一次性执行（退出码透传），`vm --list` / `--port N` / `--start`；ssh 直连实例端点，token/key 与 `us.py` 同一套解析。`vm.cmd` 是挂 PATH 的包装（本机已装到 `C:\Users\linswin\.local\bin\vm.cmd`） |
+| `supervisor/supervisor.py` | userland supervisor daemon：`rvvm_ash --serve` 实例的起停/清单/日志/审计，SQLite 状态机 + reconcile；含 ws 终端桥（stdlib RFC6455 → `ssh -tt`）与实例密钥管理；**持久卷**（`<data-root>/volumes/<label>-<uuid>` → `--data-dir` → guest `/persist`，`<dir>.lock` 单写者，`--data-root` 默认 `%LOCALAPPDATA%\rvvm-supervisor`）。**仅标准库**。API/WS 始终要求 token（无则自动生成到 `runtime/supervisor/token`），API 不回绝对宿主路径；**状态库默认 `<data-root>/supervisor.db`**（旧 per-release DB 首启迁移一次），重启/换树自动恢复。新增只读 `GET /api/doctor`、`stage` 启动阶段与带 `code`/`hint` 的错误响应。设计与用法见 `../docs/design-userland-supervisor.md` §4.3 |
+| `supervisor/web/{index.html,style.css,app.js}` | 极简 web 面板：顶部 action bar、左实例列表、中 `终端|DATA|日志` Tabs、右属性、底部状态栏；DATA 是实例数据卷的只读浏览器；错误提示带修法，实例列表/状态栏显示 daemon 的真实启动阶段。原生三文件，无构建链 |
+| `supervisor/us.py` | 上面的 CLI：`us list/start NAME --data DATA_NAME/inspect <name|uuid> [字段]/rename <name|uuid> NAME/restart <name|uuid>/stop/rm --purge/logs/exec/volumes/prune --yes/health/doctor`（doctor 只读体检并显示修法，不打印 token）；**名字必填、端口不参与寻址**，start/restart 打印含 uuid 的 JSON，token 从 flag/env/token 文件解析 |
+| `supervisor/trayctl.ps1` | 托盘命令 `userland supervisor`（short id `7aec2859`）的 stop/restart 行为：按命令行识别 7911 上的 supervisor 进程，非 supervisor 占用端口直接报错、不误杀；`taskkill /T /F` 杀 daemon 及其 core；restart 停完再 `quickcmd run-job 7aec2859`，并等新进程真正起来才返回成功。已通过 `quickcmd update` 配到 `--stop-command` / `--restart-command`，`--stop-timeout 20` |
+| `supervisor/ws_smoke.py` | ws 终端桥冒烟：`python ws_smoke.py <name|uuid> [token]`，握手 → 发命令 → 收 pty 回显 → `WS-BRIDGE-OK`；无 token 时退出 2 |
+| `supervisor/selftest.py` | supervisor 自测：fast 档（名字/uuid/inspect/改名/只读卷浏览器/静态资源/生命周期/doctor/错误码/hint/stage），`--full` 再加 guest 侧 hostfs/statfs/inode/uptime 等；独立 release + 临时 daemon/DB/数据根。本机 2026-12-08 实测 13.6s / 22.2s，见 `../docs/test-timing.md` |
+| `supervisor/vm.py` | `vm`：像 `bash` 一样用实例——`vm` 进交互 shell，`vm -c "cmd"` 一次性执行（退出码透传），`vm --list` / `--name <name|uuid>` / `--start NAME`；端口不是选择器，ssh 直连实例端点，token/key 与 `us.py` 同一套解析。`vm.cmd` 是挂 PATH 的包装（本机已装到 `C:\Users\linswin\.local\bin\vm.cmd`） |
 
 Agent 侧的完整用法（起实例、`us` 各子命令、ssh 的两种拼法、交互式 pty 测试配方、已知坑）
 在仓库里有一份：`skills/userland-vm/SKILL.md`；本机同时安装到

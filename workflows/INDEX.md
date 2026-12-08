@@ -4,7 +4,7 @@
 
 | 工作流 | 适用场景 | 状态 |
 |---|---|---|
-| `wf-build-and-test-win32.md` | Windows 上构建 VirtPass 宿主 + userland 改动，并用 `tools/*_e2e.ps1` 验证 | 已建立（2026-11-17）；2026-11-18 部分实测：构建、`--serve`、ssh 连测可用，`session_e2e.ps1` 在本环境不可用 |
+| `wf-build-and-test-win32.md` | Windows 上构建 VirtPass 宿主 + userland 改动，并用 `tools/*_e2e.ps1` 验证 | 已建立（2026-11-17）；2026-11-18 部分实测：构建、`--serve`、ssh 连测可用，`session_e2e.ps1` 在本环境不可用；2026-12-08 补 supervisor 管理面产品化验证段 |
 | `wf-debug-userland-fd.md` | guest fd 与宿主句柄不同步：EBADF、会话无输出、fork/exec 后单侧 fd 失效 | 已建立（2026-11-18，来自一次真实定位） |
 | `wf-security-hardening-batch.md` | guest/宿主边界的安全批量修复：hostfs 授权、supervisor token、per-instance run、元数据合成、构建路径 | 已建立（2026-11-19，来自 C1–C8 实战） |
 | `wf-guest-persist-run-hook.md` | 给 vpshhd 加 `/persist/run.sh` 启动钩子：ready 后 fork、不改 SSH 生命周期、脚本日志与对照手测 | 已建立（2026-12-08，来自实战） |

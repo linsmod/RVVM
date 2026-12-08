@@ -85,8 +85,10 @@ daemon 启动子进程时 cwd 设为 release 目录（guest 相对路径按进�
 
 此前是「按名字排序取第一个有 `rvvm_ash` 的目录」，于是 `release.cc2.windows.x86_64`
 这种只编了 `bin` 的试验目录会被选中，实例起来 25 秒后变 `failed`，而原因（缺 bundle）
-在界面上完全不可见。**每个 release 树各自持有 `runtime/supervisor/supervisor.db`**，
-所以选错树还等于换了一套实例状态——这一条也写进了启动日志。
+在界面上完全不可见。token 仍按 release 树存放，但**实例状态库已挪到
+`<data-root>/supervisor.db`**（默认 `%LOCALAPPDATA%\rvvm-supervisor`），跟数据卷同处
+用户数据根、不在任何 release 树里；首次启动会把旧的 per-release DB 一次性迁移过去。
+所以重启、换树都不再丢状态，这一条也写进了启动日志。
 
 daemon 单例：绑定前先 `GET /api/health` 探测目标端口，已有 daemon 应答就退出并报出
 对方的 version/release。`SO_REUSEADDR` 在 Windows 上允许第二个进程绑正在 LISTEN 的
@@ -132,35 +134,51 @@ WAL 仍不可用（`mmap(MAP_SHARED)` 返回 `ENODEV`），库请用 `journal_mo
 
 ## 5. API 面（v1 + v2 终端，CLI 与 web 共用）
 
+所有实例级路径里的 `{ref}` 是**名字或 uuid**，不是端口。端口只作为响应属性，
+不能用来寻址；uuid 精确匹配优先，历史重名返回 409 要求改用 uuid。
+
 | 方法 | 路径 | 语义 |
 |---|---|---|
-| GET | `/api/instances` | 列表（含 actual/desired/pid/端口/label/rootfs basename/启动时间），内嵌 reconcile 结果；不返回绝对宿主路径 |
-| POST | `/api/instances` | `{label?, port?}` → 分配端口、建 `roots/<port>-<uuid>` 目录并启动，同步等宽限内结果 |
-| POST | `/api/instances/{port}/start` | stopped/crashed → starting |
-| POST | `/api/instances/{port}/stop` | 终止 core（按 `.core` 的 pid）；强杀残留的注册文件由 daemon 回收 |
-| DELETE | `/api/instances/{port}` | 确保停止后删除记录并清掉实例的 rootfs 目录（保留日志与审计） |
-| GET | `/api/instances/{port}/log` | 实例日志（支持 `?tail=N`） |
-| POST | `/api/instances/{port}/exec` | `{cmd}` → `ssh -p N`，同步返回 stdout/stderr/退出码 |
+| GET | `/api/instances` | 列表（含 name/uuid/actual/desired/端口/data/rootfs basename/启动时间），内嵌 reconcile 结果；不返回绝对宿主路径 |
+| POST | `/api/instances` | `{name, data?}` → **daemon 分配端口**、建 `roots/<port>-<uuid>` 并启动；传 `port` 返回 400；响应含 name/uuid/port/data |
+| GET | `/api/instances/{ref}/inspect?fields=a,b` | 返回实例属性；不给 `fields` 返回全部，给了只返回指定字段；未知字段 400 |
+| POST | `/api/instances/{ref}/start` | stopped/crashed/failed → starting；复用原卷，无名行须先改名 |
+| PATCH | `/api/instances/{ref}` | `{name}` 改名；活实例间唯一，卷目录基名不变 |
+| POST | `/api/instances/{ref}/stop` | 终止 core（按 `.core` 的 pid）；dead pid 的陈旧注册文件立即回收 |
+| DELETE | `/api/instances/{ref}?purge=1` | 停止后删记录并清 rootfs；数据卷默认保留，purge 才删 |
+| GET | `/api/instances/{ref}/log` | 实例日志（支持 `?tail=N`） |
+| POST | `/api/instances/{ref}/exec` | `{cmd}` → `ssh -p N`，同步返回 stdout/stderr/退出码 |
 | GET | `/api/health` | daemon 版本、release basename、core 摘要（pid/shell/alive，无 endpoint 路径） |
-| GET | `/ws/{port}` | **v2 交互终端**：stdlib 最小 RFC6455 握手后，字节泵桥到 `ssh -tt -i <daemon密钥> -p N` |
-| GET | `/`、`/vendor/*` | web UI（单文件页 + xterm.js v6/fit vendor，免构建链） |
+| GET | `/api/doctor` | 只读体检：release 树、数据根可写、failed/crashed/orphan/未命名实例；不返绝对路径或 token |
+| GET | `/api/instances/{ref}/fs?path=...` | 只读列目录，范围限该实例的数据卷；拒绝绝对路径与 `..` |
+| GET | `/api/instances/{ref}/fs/file?path=...` | 只读文件预览（64 KiB）；`&raw=1` 下载原文件（8 MiB 上限） |
+| GET | `/ws/{ref}` | **v2 交互终端**：stdlib 最小 RFC6455 握手后，字节泵桥到 `ssh -tt -i <daemon密钥> -p N` |
+| GET | `/`、`/app.js`、`/style.css`、`/vendor/*` | web UI（结构 + 样式 + 逻辑三文件 + xterm.js vendor，免构建链） |
 
 鉴权：`Authorization: Bearer <SUPERVISOR_TOKEN>`，**任何来源都要求 token**
 （2026-11-19 修订：loopback 不是安全边界，guest 的 socket 就是宿主 socket，
 guest 访问 127.0.0.1 与宿主本机无区别）。未显式给 token 时 daemon 自动生成并写入
 `<release>/runtime/supervisor/token`（0600），WebSocket 走 `?token=`。
 
+错误响应统一为 `{"error": 现象, "code": 机器码, "hint": 下一步}`；老的 `error` 字段保留。
+启动失败走 HTTP 200 + `actual=failed`，结果里的 `failure: {code,message,hint,log}` 给出可操作提示。
+实例属性带 `stage`（`core_started` → `waiting_ready` → `done`/`failed`），Web 面板显示它而不是自己猜进度。
+
 ## 6. CLI（`us`）
 
 ```
 us [--url U] [--token T] [--token-file F] <command>
-  us list                     实例表
-  us start [--memfs] [label]  起实例（打印端口）
-  us stop <port>              停实例
-  us rm <port>                删记录
-  us logs <port> [-n N]       日志尾随
-  us exec <port> <command...> 在实例里跑一条命令
+  us list                     实例表（含 uuid 与端口）
+  us start NAME [--data DATA_NAME]   起实例（名字必填，打印含 uuid 的 JSON）
+  us inspect <name|uuid> [FIELD ...]  全部或部分属性（JSON）
+  us rename <name|uuid> NAME  改名（活实例间唯一）
+  us restart <name|uuid>      重启 crashed/stopped 实例并复用原数据卷
+  us stop <name|uuid>         停实例
+  us rm <name|uuid>           删记录
+  us logs <name|uuid> [-n N]  日志尾随
+  us exec <name|uuid> <command...>  在实例里跑一条命令
   us health                   daemon 自检
+  us doctor                   只读体检，给出修法；不打印 token
 ```
 
 CLI 是薄客户端：只调 HTTP API，不碰 DB、不 spawn 进程。
@@ -174,18 +192,18 @@ CLI 是薄客户端：只调 HTTP API，不碰 DB、不 spawn 进程。
 vm                       交互 shell（pty：^C、^D、窗口大小、vi 都正常）
 vm -c "uname -m"         一次性执行，退出码就是 guest 命令的退出码
 vm --list                哪些实例可连
-vm --port 7929 -c "ls /" 指定实例（默认取端口最小、即最早起的那个 running；多个实例时先探测，打不通的跳过并说明）
-vm --label web -c "ls /" 按标签选实例（标签在活着的实例之间唯一）
-vm --start               没有 running 实例时先起一个
+vm --name web -c "ls /"  按名字或 uuid 选实例（默认取最早起的 running）
+vm --start NAME          没有 running 实例时按这个名字先起一个
 ```
 
-**标签**：`us start [--port N] [label]` 里的 label 是给人用的名字，不是自由标签云。
-`start()` 拒绝与**运行中/启动中**实例重名的 label（409，并指出占用它的端口）；停掉旧实例后
-可以复用同一个名字。旧版本库里可能留下的重复标签由客户端兜底：`vm --label X` 命中多个时
-取第一个能连上的，并在 stderr 说明实际用了哪个端口。匹配是精确且区分大小写的。
+**身份**：名字必填，uuid 由 daemon 生成并成为一等字段（旧库迁移时补生成）。
+所有操作用名字或 uuid 寻址，端口只是属性；纯数字名字被拒绝，以免和端口写法混淆。
+uuid 精确匹配优先；命中多个同名行时返回 409 要求改用 uuid。
+`start()` 拒绝与**运行中/启动中**实例重名；停掉旧实例后可复用同一个名字。
+旧库里的无名行可在页面改名，重复行仍可用 uuid 精确操作。
+匹配是精确且区分大小写的。改名只改 DB 的 label 与下次启动的 hostname，数据卷目录基名不变。
 
-**标签同时是 guest 的 hostname**：daemon 启动 core 时把它（只保留 `[A-Za-z0-9._-]`，其余
-字符换成 `-`，最长 63）放进 `RVVM_HOSTNAME`，core 用它初始化该 run 的 UTS 名字——提示符
+**名字同时是 guest 的 hostname**：daemon 启动 core 时把它放进 `RVVM_HOSTNAME`，core 用它初始化该 run 的 UTS 名字——提示符
 的 `\h`、`uname -n`、`hostname` 都显示它；没有标签则保持历史上的 `rvvm-user`。
 `hostname NAME` 在 guest 内也生效：UTS 名字按 run 共享（`rvvm_uts_ns_t`，与 mount
 namespace 同样引用计数、fork 继承），所以子进程改完后父 shell 的新提示符也会变。

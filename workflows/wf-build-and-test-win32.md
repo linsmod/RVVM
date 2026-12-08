@@ -99,6 +99,30 @@ guest stdout = 进程 stdout，guest 退出码 = 进程退出码，所以普通�
 
 全览与各脚本用途见 `../tools/INDEX.md`。
 
+### supervisor 管理面产品化改动（2026-12-08 实战）
+
+适用：只改 `tools/supervisor/{supervisor.py,us.py,web/*,selftest.py}`，不动宿主 C 源码。
+前置：用独立 release 树 `release.test.windows.x86_64`、独立 daemon 端口（7912）与临时 DB/数据根，
+不要在用户正在用的 7911 daemon 上试。
+
+```powershell
+python -m py_compile tools/supervisor/supervisor.py tools/supervisor/us.py tools/supervisor/selftest.py
+node --check tools/supervisor/web/app.js
+python tools/supervisor/selftest.py --release release.test.windows.x86_64 --daemon-port 7912
+python tools/supervisor/selftest.py --release release.test.windows.x86_64 --daemon-port 7912 --full
+python tools/supervisor/us.py doctor
+```
+
+经验：
+
+- 给 API 加新字段必须同步三处：实例视图、`inspect` 字段白名单、Web 渲染与 selftest；
+  本次 `stage` 漏了 `INSPECT_FIELDS`，fast 档立刻报 400。
+- selftest 的 HTTP helper 要保留 4xx 响应体，否则无法断言 `code`/`hint`；本次首跑因此误报 2 项。
+- 进度用 daemon 写 DB 的事实；前端 3 秒轮询能在同步 POST 未返回时看到 `waiting_ready`。
+- 本次实测 fast 13.6s、full 22.2s，均高于历史值；耗时记入 `../docs/test-timing.md`。
+
+退出条件：fast/full 全绿，`us doctor` 在测试 daemon 上 OK，临时进程与目录已清理。
+
 ## 坑（都是实际踩过的）
 
 - `third_party/tinyssh` 显示 193 个 `T`（typechange）不是真改动：upstream 的 symlink（`120000`，如根目录 `int*_optblocker.c -> cryptoint/…`、`tests/* -> ../…`）被当初的克隆工具解引用成了实体文件，diff 形态是「1 行链接目标 → 整文件内容」。2026-11-18 已修复：本机可建 symlink（Dev Mode）且子模块 `core.symlinks=true`，对这批路径 `git checkout --` 恢复成真 symlink 后，子模块状态 0 行；tinysshd 按显式清单直接编译这些路径，重建产物逐字节同尺寸、会话链路验证通过。若在无 symlink 权限的环境遇到同一噪音，用 `git ls-files -s` 过滤 `120000` 后 `update-index --skip-worktree` 遮罩（不重建 checkout，保留解引用内容）。

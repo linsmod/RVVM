@@ -17,6 +17,7 @@ never touches the database, never spawns a core itself. Standard library only.
     us volumes
     us prune [--yes]
     us health
+    us doctor                      只读体检：连接、token、release、数据根、实例状态
 
 Ports are allocated by the daemon and shown as information only. Every
 operation takes a name or a uuid; a port number is never an instance reference.
@@ -130,8 +131,15 @@ def die(msg):
     sys.exit(1)
 
 
-def call(method, path, body=None):
-    """One HTTP round-trip against the daemon; errors exit non-zero."""
+class UsError(Exception):
+    """An API/transport failure that callers may want to report themselves."""
+
+
+def try_call(method, path, body=None):
+    """One HTTP round-trip; raises UsError instead of exiting.
+
+    us doctor uses this so an unreachable daemon becomes a reported check
+    rather than a CLI crash. Every other command goes through call()."""
     url = (OPTS["url"] or os.environ.get("US_URL") or
            DEFAULT_URL).rstrip("/")
     token = token_value()
@@ -149,12 +157,25 @@ def call(method, path, body=None):
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")
         try:
-            detail = json.loads(detail).get("error", detail)
+            payload = json.loads(detail)
         except (ValueError, AttributeError):
-            pass
-        die("%d %s" % (e.code, detail))
+            raise UsError("%d %s" % (e.code, detail))
+        text = "%d %s" % (e.code, payload.get("error", detail))
+        if payload.get("code"):
+            text += " [%s]" % payload["code"]
+        if payload.get("hint"):
+            text += "\n  -> " + payload["hint"]
+        raise UsError(text)
     except urllib.error.URLError as e:
-        die("daemon unreachable at %s (%s)" % (url, e.reason))
+        raise UsError("daemon unreachable at %s (%s)" % (url, e.reason))
+
+
+def call(method, path, body=None):
+    """The normal command path: a failed request exits non-zero."""
+    try:
+        return try_call(method, path, body)
+    except UsError as e:
+        die(str(e))
 
 
 def cmd_list(_):
@@ -355,6 +376,51 @@ def cmd_cat(rest):
         sys.stdout.write("\n")
 
 
+def cmd_doctor(_):
+    """Report problems and their next step; never print the token itself."""
+    url = (OPTS["url"] or os.environ.get("US_URL") or DEFAULT_URL).rstrip("/")
+    print("daemon  : %s" % url)
+    token = token_value()
+    explicit = bool(OPTS["token"] or os.environ.get("US_TOKEN") or
+                    os.environ.get("SUPERVISOR_TOKEN"))
+    if token:
+        if explicit:
+            source = "显式指定"
+        else:
+            path = default_token_file()
+            source = (os.path.basename(os.path.dirname(os.path.dirname(path))) +
+                      "/runtime/supervisor/token") if path else "--token-file"
+        print("token   : 已提供（%s）；值不显示" % source)
+    else:
+        print("token   : 缺失 -> 用 --token、--token-file 或 US_TOKEN")
+    try:
+        _, data = try_call("GET", "/api/doctor")
+    except UsError as e:
+        print("检查    : FAIL daemon 不可达 -> %s" % e)
+        print("修法    : 先启动 daemon，例如 "
+              "python tools/supervisor/supervisor.py --bind 127.0.0.1:7911")
+        sys.exit(1)
+    labels = {"ok": "OK", "warn": "注意", "fail": "失败"}
+    bad = False
+    for c in data.get("checks", []):
+        status = c.get("status", "?")
+        bad = bad or status == "fail"
+        print("%-9s %-4s %s" % (c.get("id", "?"),
+                                labels.get(status, status), c.get("title", "")))
+        if c.get("detail"):
+            print("          %s" % c["detail"])
+        if c.get("hint"):
+            print("          -> %s" % c["hint"])
+    summary = data.get("summary") or {}
+    print("summary : %d instance(s), %d volume(s), %.1f MiB"
+          % (summary.get("instances", 0), summary.get("volumes", 0),
+             (summary.get("bytes", 0) or 0) / 1048576.0))
+    if bad or not data.get("ok", True):
+        print("doctor  : 存在问题；按上面的修法处理后再跑 us doctor")
+        sys.exit(1)
+    print("doctor  : OK")
+
+
 COMMANDS = {
     "list": cmd_list,
     "start": cmd_start,
@@ -369,6 +435,7 @@ COMMANDS = {
     "volumes": cmd_volumes,
     "prune": cmd_prune,
     "health": cmd_health,
+    "doctor": cmd_doctor,
 }
 
 
