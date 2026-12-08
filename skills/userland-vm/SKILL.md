@@ -1,6 +1,6 @@
 ---
 name: userland-vm
-description: Start, drive and tear down an RVVM userland VM (a RISC-V Linux guest run by `rvvm_ash --serve`) through the userland supervisor daemon, and test inside it over its own ssh endpoint. Covers `tools/supervisor/us.py` (list/start/exec/stop/rm/logs/health), the daemon-owned ssh key and the exact ssh spelling (pty vs one-shot), running guest test apps, probing interactive terminal behaviour (Ctrl+C, Ctrl+D, window size), reading guest logs, and the rules that keep user-started instances untouched. Use whenever the task needs a real guest to run something ("跑一下 guest 里的 X", "在 VM 里验证", "起个实例测 terminal/pty/ssh"), or when a change to `src/core/rvvm_user*.c` / guest samples must be exercised end to end without booting a full QEMU machine.
+description: Start, drive and tear down an RVVM userland VM (a RISC-V Linux guest run by `rvvm_ash --serve`) through the userland supervisor daemon, and test inside it over its own ssh endpoint. Covers `tools/supervisor/us.py` (list/start/inspect/cat/exec/stop/rm/logs/health), the daemon-owned ssh key and the exact ssh spelling (pty vs one-shot), running guest test apps, probing interactive terminal behaviour (Ctrl+C, Ctrl+D, window size), reading guest logs, inspecting `/persist` via `us cat` and the read-only DATA tab, understanding the `/persist/run.sh` boot hook (ready-after fork, shell form, no OpenRC), and the rules that keep user-started instances untouched. Use whenever the task needs a real guest to run something ("跑一下 guest 里的 X", "在 VM 里验证", "起个实例测 terminal/pty/ssh"), or when a change to `src/core/rvvm_user*.c` / guest samples must be exercised end to end without booting a full QEMU machine.
 ---
 
 # userland-vm — 起一个 userland VM，用 ssh 在里面测
@@ -19,17 +19,22 @@ core 暴露一个 ssh 端点（vpshhd → tinysshd，密钥认证），**没有 
 - **daemon 永远要求 token**：显式 `--token`/`SUPERVISOR_TOKEN`，否则自动生成到
   `<release>/runtime/supervisor/token`。loopback 不再是免鉴权例外（guest 的 socket
   就是宿主 socket）。
-- 每个 release 树有自己的 `runtime/`、`runtime/supervisor/supervisor.db` 和 token。
+- token 仍在各自 release 树的 `runtime/supervisor/token`；**实例状态库在数据根**：
+  `<data-root>/supervisor.db`（默认 `%LOCALAPPDATA%\rvvm-supervisor`），旧 per-release DB
+  首次启动自动迁移一次。重启或换 release 树都不会丢状态，不需要导出导入。
 - 设计/接口文档：`docs/design-userland-supervisor.md`（§4.1 release 选取、§5 API、
   鉴权与 per-instance run 目录）。
 
 ## 前置检查（先看，别乱起）
 
 ```powershell
-# 1) daemon 在不在（托盘「userland supervisor」或手工起的都算）
+# 1) 一条命令体检：连接/token/release/数据根/实例状态（不打印 token 值）
+python tools/supervisor/us.py doctor
+
+# 2) daemon 在不在（托盘「userland supervisor」或手工起的都算）
 python tools/supervisor/us.py health
 
-# 2) 有没有现成实例能用
+# 3) 有没有现成实例能用
 python tools/supervisor/us.py list
 ```
 
@@ -54,13 +59,18 @@ python tools/supervisor/us.py list
 ## 基本操作
 
 ```powershell
-python tools/supervisor/us.py list                     # 端口/状态/期望/TCP/启动时间
-python tools/supervisor/us.py start                    # 起一个，自动分配端口
-python tools/supervisor/us.py start --port 7920 probe  # 指定端口 + label
-python tools/supervisor/us.py exec  7920 "uname -a"    # 一次性命令（自动用 daemon 的 key）
-python tools/supervisor/us.py logs  7920 -n 40         # 该实例的 core 日志
-python tools/supervisor/us.py stop  7920               # 停止（保留 rootfs 与记录）
-python tools/supervisor/us.py rm    7920               # 删除（连 rootfs、sidecar、run 目录一起清）
+python tools/supervisor/us.py list                     # 名字/uuid/端口/状态/数据卷
+python tools/supervisor/us.py start probe              # 名字必填；daemon 内部自动分配端口
+python tools/supervisor/us.py inspect probe            # 全部属性（JSON，含 uuid）
+python tools/supervisor/us.py inspect probe uuid port  # 只要指定字段
+python tools/supervisor/us.py exec  probe "uname -a"   # 一次性命令（自动用 daemon 的 key）
+python tools/supervisor/us.py cat   probe              # 打印实例 /persist/run.sh（默认）
+python tools/supervisor/us.py cat   probe run.log      # 打印 /persist/run.log
+python tools/supervisor/us.py logs  probe -n 40        # 该实例的 core 日志
+python tools/supervisor/us.py restart probe            # 重启 crashed/stopped 实例，复用原卷
+python tools/supervisor/us.py stop  probe              # 停止（保留 rootfs 与记录）
+python tools/supervisor/us.py rm    probe              # 删除（rootfs/sidecar/run 清，数据卷保留）
+# 上面的 probe 都可以换成 uuid；端口不是实例引用。
 # token 自动发现只认 release.* 树；自定义树/多 daemon 时显式指定：
 python tools/supervisor/us.py --token-file <release>/runtime/supervisor/token list
 python tools/supervisor/us.py --token <token> health
@@ -68,13 +78,13 @@ python tools/supervisor/us.py --token <token> health
 
 **`us start` 是同步的，不需要再补一次调用**：请求会一直等到 guest 的 `vpshhd` 报就绪
 （`<release>/runtime/run/<port>/<port>.ready`；旧 daemon 的共享标记也兼容）才返回。
-返回 `instance up: port=N pid=P` 且退出码 0，就表示 **ssh 现在就能用**——直接
-`us exec` / ssh，别再轮询 `list` 或 sleep。返回 `instance failed` 且退出码 1 才是真失败
-（先 `logs <port>`，不要重试着猜）。`list` 的 `ssh_ready` 字段只用来查看**已经存在的**
-实例（比如别人起好的、或你接手前就在跑的）。
+返回一行 JSON（含 `name`/`uuid`/`port`/`data`/`actual`/`pid`）且退出码 0，就表示
+**ssh 现在就能用**——用 JSON 里的 uuid 或名字直接 `us exec` / ssh，别再轮询 `list`
+或 sleep。退出码 1 才是真失败（先 `logs <名字或uuid>`，不要重试着猜）。
+`list` 的 `ssh_ready` 字段只用来查看**已经存在的**实例。
 
 API 等价入口（要别的语言/脚本时）：`http://127.0.0.1:7911/api/health`、
-`/api/instances`、`POST /api/instances`、`POST /api/instances/<port>/exec`；
+`/api/instances`、`POST /api/instances`、`POST /api/instances/<name|uuid>/exec`；
 **所有 API/WS 都必须带 token**：HTTP 用 `Authorization: Bearer <token>`，
 WS 用 `?token=<token>`。API 只回 release/rootfs/log_path basename，不回 endpoint
 或绝对宿主路径；失败 `note` 里也不再拼全路径。
@@ -100,6 +110,8 @@ ssh -tt -i $key -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLeve
   一次性命令不要 `-tt`，否则输出会带 CRLF 和提示符。
 - Windows 上 `UserKnownHostsFile=NUL`，Linux 上 `/dev/null`。
 - 密钥模式只认 daemon 生成的那把；手边没有 key 时用 `us exec`。
+  supervisor 起的实例会写 `auth.pub`，所以裸 `ssh -p <port> 127.0.0.1` 会
+  `Permission denied (publickey)`；这是正常鉴权，不是 VM 没起来。
 
 ## vm：像 `bash` 一样用实例（本机已装好）
 
@@ -109,15 +121,17 @@ ssh -tt -i $key -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLeve
 vm                                   # 进交互 shell（pty：^C/^D/vi/窗口大小都正常）
 vm -c "uname -m; ls /"               # 一次性执行，退出码就是 guest 命令的
 vm --list                            # 有哪些 running 实例（含标签）
-vm --label web -c "ls /data/app"     # 按标签选（标签在活实例间唯一，重名会被 409 拒绝）
-vm --port 7929 -c "cat /etc/hostname"
-vm --start                           # 没有 running 实例时先起一个
+vm --name web -c "ls /data/app"      # 按名字或 uuid 选实例
+vm --start probe                     # 没有 running 实例时按名字先起一个
 ```
 
-- 起实例时给名字：`python tools/supervisor/us.py start web`（label 是位置参数）。
-  这个 label 会变成 guest 的 hostname：提示符 `web:~#`、`uname -n`、`hostname` 都是它
-  （无标签仍是 `rvvm-user`）。guest 里 `hostname NAME` 也生效，且对同一 run 的所有进程可见。
-- 默认连**端口最小（最早启动）**的 running 实例；`--port` / `--label` 二选一。
+- 起实例必须给名字：`python tools/supervisor/us.py start web`（名字是必填位置参数，
+  格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；页面与 daemon API
+  同样强制）。这个名字会变成 guest 的 hostname：提示符 `web:~#`、`uname -n`、
+  `hostname` 都是它。guest 里 `hostname NAME` 也生效，且对同一 run 的所有进程可见。
+- 改名：`python tools/supervisor/us.py rename <name|uuid> new-name`（活实例间唯一；
+  数据卷目录基名不变）。老库里的无名实例在网页属性面板也能改名。
+- 默认连**最早启动**的 running 实例；只用 `--name` 按名字或 uuid 选，端口不是选择器。
 - token/key 与 `us.py` 同一套解析（`--url/--token/--token-file` → 环境变量 → 最新的
   `release.*/runtime/supervisor/token`，私钥在同目录 `id_ed25519`）。
 - 连不上时（ssh 退出码 255）会提示还有哪些实例可换，不做静默切换。
@@ -130,7 +144,7 @@ vm --start                           # 没有 running 实例时先起一个
 **1. 跑 guest 内的测试程序**（bundle 里的 app 都在 `/data/app/<id>/bin/<id>.exe`）：
 
 ```powershell
-python tools/supervisor/us.py exec 7920 "/data/app/test_jobctl/bin/test_jobctl.exe"
+python tools/supervisor/us.py exec probe "/data/app/test_jobctl/bin/test_jobctl.exe"
 # 退出码经 exec 的 exit 字段；输出里 "=== PASS: ... ===" / "=== FAIL: N check(s) ==="
 ```
 
@@ -150,11 +164,11 @@ p = subprocess.Popen(["ssh", "-tt", "-i", key, "-o", "StrictHostKeyChecking=no",
 - 发给 pty 的**回车是 `\r`**（或 `\n`，行规程 ICRNL 会转），命令以 `\n` 结尾即可。
 - 连按两次 `^C` 后会话必须还活着——这是曾经卡死过的回归点（见 `docs/fix-userland-tty-cc.md`）。
 
-**3. 直接看某个进程的行为**：`us exec 7920 "ps -o pid,ppid,stat,args"`，
+**3. 直接看某个进程的行为**：`us exec probe "ps -o pid,ppid,stat,args"`，
 或 ssh 里跑 `/bin/busybox <applet>`。guest 里只有 busybox + 打包进来的程序。
 
 **4. websocket 终端桥**（页面用的那条路）：
-`python tools/supervisor/ws_smoke.py <port> <token>`（token 也可走 `US_TOKEN` /
+`python tools/supervisor/ws_smoke.py <name|uuid> <token>`（token 也可走 `US_TOKEN` /
 `SUPERVISOR_TOKEN` / 最新的 `release.*/runtime/supervisor/token`），
 握手 → 发命令 → 断言回显，判据 `WS-BRIDGE-OK`。
 
@@ -163,18 +177,38 @@ guest root 的自带权限。要测这个能力，直起 core 时加
 `rvvm_ash --serve ... --allow-guest-hostfs`；supervisor 起的实例不带这个参数。
 宿主预挂载（如 `/run/vpsessiond`）不受影响。
 
+## `/persist` 启动钩子与文件查看
+
+- `vpshhd` 在写好 `<port>.ready` **之后**检查 `/persist/run.sh`；存在就 `fork()` 一个
+  `/bin/sh /persist/run.sh` 子进程，stdout/stderr 追加到 `/persist/run.log`。
+  钩子不阻塞 supervisor 的 ready 判据，也不替换 `vpshhd`；`us restart` / core 重建会重放。
+- 用 `sh <file>` 调用，宿主 `/persist` 的 executable bit 不持久；脚本用 LF 行尾。
+  它不是 SysV/OpenRC init：不要直接拿 Alpine 包里的 `openrc-run` 脚本跑；
+  长驻程序建议在脚本末尾 `exec /persist/myapp`。
+- 查看：`us cat <name|uuid>` 默认读 `run.sh`，`us cat <ref> run.log` 读钩子日志；
+  Web 的 DATA Tab 是同一个只读数据卷浏览器，guest 停机也能看。
+  CLI 只输出文本；二进制文件会提示改用 Web 下载。
+- 要看真实 guest 根，用 **终端 Tab** / `vm` / `us exec`，别把 DATA 当根；
+  DATA 的范围只有 `<data-root>/volumes/<name>-<uuid>/`，即 guest 的 `/persist`。
+- Web **不支持 SFTP**；浏览器只能走现有的 terminal WebSocket 与只读 fs API。
+  外部 SFTP 客户端可用，但需要 guest 内安装 `openssh-sftp-server`
+  （riscv64 路径 `/usr/lib/ssh/sftp-server`）并在 `vpshhd` 给 tinysshd 注册
+  `-x sftp=/usr/lib/ssh/sftp-server`；当前镜像/启动参数都还没做这一步。
+
 ## 纪律与已知坑
 
 - **只动自己起的实例**：先 `list` 看端口归属；用户的实例用 `stop`/`rm` 之前先问。
-- 任务结束把实例删掉（`us rm <port>`），别留 core、rootfs、sidecar 和端口。
+- 任务结束把实例删掉（`us rm <名字或uuid>`），别留 core、rootfs、sidecar 和端口。
 - 一个端口一个 core；同一个端口重复启动会被 daemon 拒绝（而不是覆盖）。
 - 改的是 `rvvm_user.c` 这类 core 代码时，**先重新构建 release 树**（`mingw32-make BUILDDIR=... bin`），
   再 `us start`；daemon 和 core 用的是 exe 本体，不会热更新。构建目录必须带 `bundle/` 才算可用。
 - daemon 的启动参数随源码演进（例如新增 `--run-dir`）：core/supervisor 改动后没重建时，
   旧 exe 会以 `unexpected argument '--run-dir'` 立刻退出，`us start` 很快报
   `core exited before sshd was ready`（不是 25 秒超时），实例日志里就是那条 usage。
-- 网页 UI 现在必须填 token（头部输入框，存在 localStorage）：值在
+- 网页 UI 必须填 token（顶部 action bar 的输入框，存在 localStorage）：值在
   `<release>/runtime/supervisor/token`，和 `us` 自动读的是同一个。
+  页面结构为顶部 action bar + 左实例列表 / 中 `终端|DATA|日志` Tabs / 右属性 + 底部状态栏；
+  DATA 是该实例数据卷的只读浏览器（guest 停机也能看），daemon 侧走 `/fs` API。
 - 别用 `release.` 开头命名一次性的试验构建目录：daemon 会自动发现 `release.*`，
   不合格的会被跳过并写日志（能跑，但会让人以为选错了树）。
 - **`us` 返回 401 unauthorized**：daemon 现在强制 token。用
