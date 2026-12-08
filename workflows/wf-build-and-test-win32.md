@@ -16,7 +16,26 @@ WSL 形态的有状态会话（见 `../ash_wsl_stateful_design.md`）。
 - PowerShell Core（`pwsh`）。**不要用 heredoc**（`<<`）。
 - 工具链由 `build_virtpass.ps1` 自己定位（mingw32-make 等），不需要预先配 PATH。
 - 当前工作区必须没有正在运行的 `rvvm_winhost_x86_64.exe` / `rvvm_ash_x86_64.exe`
-  —— Windows 上运行中的 exe 被锁，relink 会报 `Permission denied`。
+  —— Windows 上运行中的 exe 被锁，relink 会报 `Permission denied`。自己起的临时
+  `rvvm_user_x86_64.exe` 同样锁文件：构建前先确认没有残留（`Get-Process rvvm_user_x86_64`）。
+
+### 沙箱里 cc1.exe 崩溃时怎么构建
+
+宿主沙箱（注入 `tsbx.dll`）会让 MSYS2 GCC 15 的 `cc1.exe` / `cc1plus.exe` / `lto1.exe`
+一启动就崩，退出码 `0xC00004BC`、没有任何诊断，`make` 只打印 `[CC] xxx.c` 然后 `Error 1`。
+判别：`cc1.exe --version` 返回 127；`cc --version`、`as --version`、`collect2`、`cmake`、`zig`
+都正常；`ldd cc1.exe` 里有 `tsbx.dll`。
+
+绕法（经托盘宿主，沙箱外执行）：
+
+```powershell
+qcmd exec --workdir H:\github_repos\RVVM -- "tools\build_outside_sandbox.bat bin -j8"
+```
+
+`tools\build_outside_sandbox.bat` 自己前置 `C:\msys64\mingw64\bin` 和 zig 目录（可用
+`ZIG_DIR` 覆盖）、`cd /d` 到仓库、把 `make %*` 输出写 `tmp\build-outside.log`、退出码写
+`tmp\build-outside.done`——`qcmd exec` 是异步的，靠这个文件判完成。
+或者关掉沙箱后用普通 `pwsh ./build_virtpass.ps1 -Target win32`。
 
 ## 命令
 
