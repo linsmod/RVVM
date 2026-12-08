@@ -129,6 +129,12 @@ guest 里只有 busybox + 打包进来的程序。
 **5. guest 自己 `mount -t hostfs`** 默认 `EPERM`：宿主路径是宿主能力，不是 guest root 的自带权限。
 supervisor 起的实例不带这个授权；宿主预挂载（如 `/run/vpsessiond`）不受影响。
 
+**6. 跑自己编的程序**：默认镜像里没有编译器，也没有第三方库头文件。程序在宿主上用
+`zig cc -target riscv64-linux-musl` 编好，写进实例的数据卷（guest 的 `/persist`）再跑。
+需要 libcurl / sqlite3 时用 `<release>/guest-sdk/`（`tools/pack_sdk.py` 生成），并且
+**必须动态链接**——bundle 里只有 `.so`。宿主写的可执行位在 guest 里不生效，先
+`chmod +x /persist/x` 再执行。细节见 `workflows/wf-build-and-test-win32.md`。
+
 ## `/persist` 启动钩子与文件查看
 
 - ssh 就绪后，guest 检查 `/persist/run.sh`；存在就执行，stdout/stderr 追加到 `/persist/run.log`。
