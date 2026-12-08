@@ -11705,6 +11705,13 @@ static bool userland_own_ready(int host_fd, bool write)
     struct userland_pty* pty = NULL;
     bool master = false;
     int dev = -1;
+    if (userland_eventfd_is_fd(host_fd)) {
+        /* The counter is the readiness. Without this an eventfd is "ours" (the
+         * host cannot watch it) but never ready, so a thread parked in poll(2)
+         * on it waits forever: that is exactly the wake fd c-ares hands its
+         * resolver thread, and curl_easy_cleanup() joins that thread. */
+        return userland_eventfd_ready(host_fd, write);
+    }
     if (userland_pty_by_fd(host_fd, &pty, &master)) {
         return write || userland_pty_readable(pty, master);
     }
@@ -18820,6 +18827,12 @@ static void* rvvm_user_thread_wrap(void* arg)
                                : (rvvm_addr_t)-UAPI_EAGAIN;
                         } else if (userland_dev_by_fd(hfd, &dev)) {
                             a0 = (rvvm_addr_t)userland_dev_read(dev, buf, a2, block);
+                        } else if (userland_eventfd_is_fd(hfd)) {
+                            /* A synthetic counter: its bytes are this layer's,
+                             * not the host's. The reserved number has no host
+                             * descriptor behind it, so read() on it here would
+                             * only ever answer EBADF. */
+                            a0 = (rvvm_addr_t)userland_eventfd_read(hfd, buf, a2, block);
                         } else {
                             /* A host descriptor: its O_NONBLOCK is the host's,
                              * set through fcntl(2) like any Linux guest expects
@@ -18904,6 +18917,12 @@ static void* rvvm_user_thread_wrap(void* arg)
                                                                  userland_fd_write_blocks(uctx(), (int)a0));
                         } else if (userland_dev_by_fd(host_fd, &dev)) {
                             a0 = (rvvm_addr_t)userland_dev_write(dev, wbuf, a2);
+                        } else if (userland_eventfd_is_fd(host_fd)) {
+                            /* A synthetic counter: the value goes into this
+                             * layer's own state and wakes a parked reader. The
+                             * reserved number is not a host descriptor, so the
+                             * host write() below would answer EBADF. */
+                            a0 = (rvvm_addr_t)userland_eventfd_write(host_fd, wbuf, a2);
                         } else if (uctx()->console_sink) {
                             /* The sink recognizes the host's 1/2 and writes
                              * every other fd through to the host itself, so it
