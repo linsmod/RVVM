@@ -8132,6 +8132,27 @@ static bool userland_fd_serves_own(rvvm_userland_t* ctx, int fd)
     return userland_fd_is_console(ctx, fd);
 }
 
+/* Apply O_NONBLOCK to the host socket behind @host_fd.
+ *
+ * A socket anchor's number lives far above the CRT's fd range, so host fcntl()
+ * answers EBADF and the socket keeps the blocking default it was created with -
+ * while the guest's own flag word says O_NONBLOCK, which is what the read path
+ * consults. The guest then expects EAGAIN and the host call parks instead: curl
+ * creates its sockets with SOCK_NONBLOCK, so its cleanup read() on a finished
+ * connection could never come back. */
+static void userland_socket_set_nonblock(int host_fd, bool on)
+{
+    if (win_socket_is_fd(host_fd)) {
+        win_socket_set_nonblock(host_fd, on ? 1 : 0);
+        return;
+    }
+    int flags = fcntl(host_fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(host_fd, F_SETFL, on ? (flags | UAPI_O_NONBLOCK)
+                                   : (flags & ~UAPI_O_NONBLOCK));
+    }
+}
+
 /* The guest's open-file flag word for a descriptor (see rvvm_fd_entry_t::flags):
  * what F_GETFL answers, and where the read path reads O_NONBLOCK from for the
  * descriptors this userland serves itself. */
@@ -20351,7 +20372,7 @@ case 179: // sysinfo
                                               UAPI_O_RDWR | ((type & UAPI_SOCK_NONBLOCK)
                                                              ? UAPI_O_NONBLOCK : 0));
                         if (type & UAPI_SOCK_NONBLOCK) {
-                            fcntl(host_fd, F_SETFL, UAPI_O_NONBLOCK);
+                            userland_socket_set_nonblock(host_fd, true);
                         }
                     }
                     break;
@@ -20387,8 +20408,8 @@ case 179: // sysinfo
                             /* Both ends get the host's own non-blocking mode: a
                              * guest that asked for it expects read to say EAGAIN
                              * rather than park (see posix_shim.c). */
-                            fcntl(host0, F_SETFL, UAPI_O_NONBLOCK);
-                            fcntl(host1, F_SETFL, UAPI_O_NONBLOCK);
+                            userland_socket_set_nonblock(host0, true);
+                            userland_socket_set_nonblock(host1, true);
                         }
                     }
                     break;
@@ -20724,7 +20745,7 @@ case 179: // sysinfo
                                               UAPI_O_RDWR | ((flags & UAPI_SOCK_NONBLOCK)
                                                              ? UAPI_O_NONBLOCK : 0));
                         if (flags & UAPI_SOCK_NONBLOCK) {
-                            fcntl(host_fd, F_SETFL, UAPI_O_NONBLOCK);
+                            userland_socket_set_nonblock(host_fd, true);
                         }
                     }
                     break;

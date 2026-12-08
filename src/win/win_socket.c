@@ -929,6 +929,7 @@ int win_socket_set_nonblock(int fd, int on)
 {
     SOCKET s = wsock_fd_get(fd);
     u_long nb = on ? 1 : 0;
+    RVVM_TRC(RVVM_TRC_WSOCK, "set_nonblock(fd=%d on=%d sock=%p)", fd, on, (void*)(uintptr_t)s);
     if (s == INVALID_SOCKET) {
         errno = ENOTSOCK;
         return -1;
