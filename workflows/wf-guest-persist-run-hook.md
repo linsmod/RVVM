@@ -70,13 +70,26 @@ ssh -p 7931 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null 127.0.0.
 python tools/supervisor/selftest.py --release release.test.windows.x86_64 --daemon-port 7912
 ```
 
+查看实例里的启动脚本（CLI 读 `/persist`，默认 `run.sh`）：
+
+```bash
+python tools/supervisor/us.py cat <name|uuid>
+python tools/supervisor/us.py cat <name|uuid> run.sh
+```
+
+Web 的 DATA Tab 也能浏览和预览同一个只读卷；CLI 只做文本输出，
+二进制文件提示改用 Web 下载。
+
 ## 本次记录（2026-12-08）
 
 - 编译 `vpshhd.exe` 成功；`pack-system` 重打 `system.tar.gz` 成功（13.4 s）。
 - 有 `run.sh`：ready=yes，`run.marker=hook-ran`，`run.log` 含 `hook-stdout`，ssh 返回 `SSH-OK`（4.0 s）。
 - 无 `run.sh`：ready=yes，无 `run.log`，ssh 返回 `SSH-OK`（0.6 s）。
 - supervisor fast selftest：PASS，0 failure，13.3 s。
-- 测试 core 全部停止；临时目录用 Python 批量删除，未清理构建产物。
+- `us cat <ref>` 对无 `run.sh` 的实例返回 404；对二进制文件提示改用 Web 下载；
+  隔离 daemon 的 `catcase` 卷写入 `run.sh` 后，`us cat catcase` 与显式 `run.sh`
+  都正确输出 `#!/bin/sh` / `echo CAT-OK`。
+- 测试 core 与隔离 daemon 全部停止；临时目录用 Python 批量删除，未清理构建产物。
 
 ## 退出与改进条件
 

@@ -5,14 +5,21 @@ Talks only to the daemon's HTTP API (see docs/design-userland-supervisor.md):
 never touches the database, never spawns a core itself. Standard library only.
 
     us list
-    us start [--port N] [--data NAME] [label]
-    us stop <port>
-    us rm <port> [--purge]
-    us logs <port> [-n N]
-    us exec <port> <command...>
+    us start NAME [--data DATA_NAME]
+    us inspect <name|uuid> [FIELD ...]
+    us rename <name|uuid> NAME
+    us restart <name|uuid>
+    us stop <name|uuid>
+    us rm <name|uuid> [--purge]
+    us logs <name|uuid> [-n N]
+    us cat <name|uuid> [PATH]       print a file from /persist (default run.sh)
+    us exec <name|uuid> <command...>
     us volumes
     us prune [--yes]
     us health
+
+Ports are allocated by the daemon and shown as information only. Every
+operation takes a name or a uuid; a port number is never an instance reference.
 
 Endpoint/token: --url/--token/--token-file flags, then US_URL / US_TOKEN /
 US_TOKEN_FILE / SUPERVISOR_TOKEN, then the newest
@@ -24,11 +31,27 @@ the host's network stack), so leaving it empty is not a fallback.
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:7911"
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def valid_name(name):
+    return NAME_RE.fullmatch(name) is not None and name[-1] not in ".-" \
+        and not name.isdigit()
+
+
+def ref_path(ref, suffix=""):
+    """One instance-scoped API path. The reference is a name or a uuid."""
+    if not ref or (ref.isdigit() and len(ref) <= 5):
+        die("an instance reference must be a name or uuid, not a port: %r" % ref)
+    return "/api/instances/" + urllib.parse.quote(ref, safe="") + suffix
+
 
 # Set by main() from the flags; call() is used by every command, so keeping
 # the options here avoids threading them through seven signatures.
@@ -140,61 +163,99 @@ def cmd_list(_):
     if not inst:
         print("no instances")
         return
-    print("%-6s %-9s %-8s %-4s %-20s %-12s %s" %
-          ("PORT", "ACTUAL", "DESIRED", "TCP", "STARTED", "LABEL", "DATA"))
+    print("%-12s %-9s %-8s %-4s %-34s %-6s %-20s %s" %
+          ("NAME", "ACTUAL", "DESIRED", "TCP", "UUID", "PORT", "STARTED", "DATA"))
     for i in inst:
-        print("%-6d %-9s %-8s %-4s %-20s %-12s %s" % (
-            i["port"], i["actual"], i["desired"],
-            "yes" if i.get("tcp") else "no",
-            i.get("started_at") or "-",
+        print("%-12s %-9s %-8s %-4s %-34s %-6d %-20s %s" % (
             i.get("label") or "-",
+            i["actual"], i["desired"],
+            "yes" if i.get("tcp") else "no",
+            i.get("uuid") or "-",
+            i["port"],
+            i.get("started_at") or "-",
             i.get("data") or "-"))
 
 
 def cmd_start(rest):
     p = argparse.ArgumentParser(prog="us start", add_help=False)
-    p.add_argument("--port", type=int)
     p.add_argument("--data", metavar="NAME",
                    help="give this instance a durable directory "
                         "(<data-root>/volumes/<NAME>-<uuid>), mounted at /persist")
-    p.add_argument("label", nargs="*")
+    p.add_argument("name", help="instance name (also the guest hostname)")
     a = p.parse_args(rest)
+    if not valid_name(a.name):
+        die("invalid name %r (use 1-63 chars: letters, digits, . _ -; "
+            "not all digits)" % a.name)
     _, data = call("POST", "/api/instances",
-                   {"label": " ".join(a.label) or None, "port": a.port,
-                    "data": a.data})
-    if data.get("actual") == "running":
-        print("instance up: port=%d pid=%s" % (data["port"], data.get("pid")))
-    else:
-        print("instance %s: port=%d (see `us logs %d`)"
-              % (data.get("actual"), data["port"], data["port"]))
+                   {"name": a.name, "data": a.data})
+    if data.get("actual") != "running":
+        print("instance %s: %s (see `us logs %s`)"
+              % (a.name, data.get("actual"), data.get("uuid") or a.name))
         sys.exit(1)
+    # Print the identity first: callers confirm the uuid instead of a port.
+    print(json.dumps({k: data.get(k) for k in
+                      ("name", "uuid", "port", "actual", "data", "pid")},
+                     ensure_ascii=False))
+
+
+def cmd_inspect(rest):
+    p = argparse.ArgumentParser(prog="us inspect", add_help=False)
+    p.add_argument("ref", help="instance name or uuid")
+    p.add_argument("fields", nargs="*", help="only return these fields")
+    a = p.parse_args(rest)
+    suffix = "?fields=" + ",".join(a.fields) if a.fields else ""
+    _, data = call("GET", ref_path(a.ref, "/inspect" + suffix))
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def cmd_rename(rest):
+    p = argparse.ArgumentParser(prog="us rename", add_help=False)
+    p.add_argument("ref", help="instance name or uuid")
+    p.add_argument("name")
+    a = p.parse_args(rest)
+    if not valid_name(a.name):
+        die("invalid name %r (use 1-63 chars: letters, digits, . _ -)" % a.name)
+    _, data = call("PATCH", ref_path(a.ref), {"name": a.name})
+    print("renamed: %s -> %s" % (a.ref, data["name"]))
+
+
+def cmd_restart(rest):
+    p = argparse.ArgumentParser(prog="us restart", add_help=False)
+    p.add_argument("ref", help="instance name or uuid")
+    a = p.parse_args(rest)
+    _, data = call("POST", ref_path(a.ref, "/start"), {})
+    if data.get("actual") != "running":
+        print("instance %s: %s (see `us logs %s`)"
+              % (a.ref, data.get("actual"), a.ref), file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({k: data.get(k) for k in
+                      ("name", "uuid", "port", "actual", "data", "pid")},
+                     ensure_ascii=False))
 
 
 def cmd_stop(rest):
     p = argparse.ArgumentParser(prog="us stop", add_help=False)
-    p.add_argument("port", type=int)
+    p.add_argument("ref", help="instance name or uuid")
     a = p.parse_args(rest)
-    call("POST", "/api/instances/%d/stop" % a.port, {})
-    print("stopped: port=%d" % a.port)
+    _, data = call("POST", ref_path(a.ref, "/stop"), {})
+    print("stopped: %s" % (data.get("name") or a.ref))
 
 
 def cmd_rm(rest):
     p = argparse.ArgumentParser(prog="us rm", add_help=False)
-    p.add_argument("port", type=int)
+    p.add_argument("ref", help="instance name or uuid")
     p.add_argument("--purge", action="store_true",
                    help="also delete the instance's durable directory "
                         "(the default is to keep it)")
     a = p.parse_args(rest)
-    path = "/api/instances/%d" % a.port + ("?purge=1" if a.purge else "")
-    _, data = call("DELETE", path)
+    _, data = call("DELETE", ref_path(a.ref) +
+                   ("?purge=1" if a.purge else ""))
     kept = data.get("data")
-    if a.purge:
-        print("removed: port=%d (data purged)" % a.port)
-    elif kept:
-        print("removed: port=%d (data kept: %s; `us rm %d --purge` deletes it)"
-              % (a.port, kept, a.port))
-    else:
-        print("removed: port=%d" % a.port)
+    print("removed: %s (uuid %s%s)" % (
+        data.get("name") or a.ref, data.get("uuid") or "?",
+        ", data purged" if a.purge else
+        (", data kept: %s; `us rm %s --purge` deletes it" % (kept, a.ref)
+         if kept else "")))
 
 
 def cmd_volumes(_):
@@ -213,22 +274,22 @@ def cmd_volumes(_):
 
 def cmd_logs(rest):
     p = argparse.ArgumentParser(prog="us logs", add_help=False)
-    p.add_argument("port", type=int)
+    p.add_argument("ref", help="instance name or uuid")
     p.add_argument("-n", type=int, default=50)
     a = p.parse_args(rest)
-    _, data = call("GET", "/api/instances/%d/log?tail=%d" % (a.port, a.n))
+    _, data = call("GET", ref_path(a.ref, "/log?tail=%d" % a.n))
     for line in data.get("log", []):
         print(line)
 
 
 def cmd_exec(rest):
     p = argparse.ArgumentParser(prog="us exec", add_help=False)
-    p.add_argument("port", type=int)
+    p.add_argument("ref", help="instance name or uuid")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     a = p.parse_args(rest)
     if not a.cmd:
         die("a command is required")
-    _, data = call("POST", "/api/instances/%d/exec" % a.port,
+    _, data = call("POST", ref_path(a.ref, "/exec"),
                    {"cmd": " ".join(a.cmd)})
     out = data.get("stdout", "")
     err = data.get("stderr", "")
@@ -270,19 +331,40 @@ def cmd_health(_):
     print("daemon  : %s" % data.get("version"))
     print("release : %s" % data.get("release"))
     cores = data.get("cores", {})
-    # JSON object keys are strings, and the pid may come back as one too.
     print("cores   : %s" % (", ".join(
         "%s(pid %s, %s)" % (p, v.get("pid", "?"),
                             "alive" if v.get("alive") else "dead")
         for p, v in sorted(cores.items(), key=lambda kv: int(kv[0]))) or "none"))
 
 
+def cmd_cat(rest):
+    p = argparse.ArgumentParser(prog="us cat", add_help=False)
+    p.add_argument("ref", help="instance name or uuid")
+    p.add_argument("path", nargs="?", default="run.sh",
+                   help="path inside /persist (default: run.sh)")
+    a = p.parse_args(rest)
+    query = urllib.parse.urlencode({"path": a.path})
+    _, data = call("GET", ref_path(a.ref, "/fs/file?" + query))
+    if data.get("binary"):
+        die("%s is binary; use the web DATA page to download it" % a.path)
+    text = data.get("text", "")
+    if data.get("truncated"):
+        print("... (preview truncated)", file=sys.stderr)
+    sys.stdout.write(text)
+    if text and not text.endswith("\n"):
+        sys.stdout.write("\n")
+
+
 COMMANDS = {
     "list": cmd_list,
     "start": cmd_start,
+    "inspect": cmd_inspect,
+    "rename": cmd_rename,
+    "restart": cmd_restart,
     "stop": cmd_stop,
     "rm": cmd_rm,
     "logs": cmd_logs,
+    "cat": cmd_cat,
     "exec": cmd_exec,
     "volumes": cmd_volumes,
     "prune": cmd_prune,
