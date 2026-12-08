@@ -314,6 +314,26 @@ def pid_terminate(pid):
                 pass
 
 
+def core_exit_hint(rc):
+    """What an exit code says about a core that never became ready.
+
+    A core's own vocabulary is ASH_EXIT_* (64-70, src/virtpass/win32-host/
+    ash_core.h); a small foreign code means it left before ash_serve() decided
+    anything. On Windows an access-denied termination is the usual shape of a
+    process a host-side guard ended right after CreateProcess - the core never
+    ran a line, so its log is empty and the guest's rootfs was never touched."""
+    if rc is None:
+        return "用 us logs <name|uuid> 查看该实例的最近输出"
+    if os.name == "nt" and rc == 5:
+        return ("退出码 5 是 ERROR_ACCESS_DENIED：进程创建后被宿主侧（沙箱/"
+                "安全软件）终止，core 自身没有执行到任何代码。确认 daemon 是在"
+                "当前会话里启动的，或改用后台任务方式起 daemon")
+    if os.name == "nt" and rc >= 0xC0000000:
+        return ("退出码 0x%08X 是 Windows 异常终止；用 us logs <name|uuid> "
+                "查看该实例的最近输出" % rc)
+    return "用 us logs <name|uuid> 查看该实例的最近输出（退出码 %d）" % rc
+
+
 def tcp_open(port, timeout=1.0):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -695,31 +715,36 @@ class Supervisor:
             except OSError:
                 pass
 
-    def wait_ready(self, port, started_at, child_pid=None):
-        """("ready"|"dead"|"timeout", pid). The marker is the answer; a live
+    def wait_ready(self, port, started_at, proc=None):
+        """("ready"|"dead"|"timeout", pid, rc). The marker is the answer; a live
         core with no marker after READY_FALLBACK_S falls back to a TCP connect,
-        logged, so an older guest still works instead of failing the start."""
+        logged, so an older guest still works instead of failing the start.
+
+        Liveness is the spawned process's own exit status, not just its pid: a
+        pid alone cannot tell "never ran" from "still booting", and it drops the
+        one number that says why a start failed (see core_exit_hint)."""
         deadline = started_at + self.grace
         seen_pid = None
         while time.time() < deadline:
             time.sleep(0.25)
+            rc = proc.poll() if proc is not None else None
             info = core_snapshot(self.release).get(port)
             if info and info["alive"]:
                 seen_pid = info["pid"]
                 if self.ready_present(port):
-                    return "ready", seen_pid
+                    return "ready", seen_pid, None
                 if time.time() - started_at >= READY_FALLBACK_S and tcp_open(port):
                     log_line("port %d: ssh answers but no readiness marker - "
                              "guest predates it? using the TCP probe" % port)
-                    return "ready", seen_pid
+                    return "ready", seen_pid, None
             elif info is not None:
                 # The registry is there and its pid is gone: the core died.
-                return "dead", seen_pid
-            elif child_pid and time.time() - started_at > 1.0 and \
-                    not pid_alive(child_pid):
-                # Died before it ever wrote a registry file.
-                return "dead", seen_pid
-        return "timeout", seen_pid
+                return "dead", seen_pid, rc
+            elif proc is not None and rc is not None and \
+                    time.time() - started_at > 1.0:
+                # Exited before it ever wrote a registry file.
+                return "dead", seen_pid, rc
+        return "timeout", seen_pid, (proc.poll() if proc is not None else None)
 
     # -- listing -----------------------------------------------------------
 
@@ -1164,15 +1189,24 @@ class Supervisor:
                                 "bundle/{rootfs,system,apps}.tar.gz 的完整树，或先构建 bundle")
         if label:
             # A label is how a client names an instance ("vm --label web"), so
-            # it has to pick exactly one live machine. Rows written before this
-            # check can still share one; the client copes with those.
+            # it has to pick exactly one machine - live or stopped. A stopped
+            # row with the same name used to be ignored, which quietly produced
+            # a second row with that label and no data volume: `list` then shows
+            # two identical names and `us stop web` picks one of them.
             for row in self.db.instances():
-                if row["port"] != port and (row["label"] or "") == label and \
-                        row["actual"] in ("starting", "running"):
+                if row["port"] == port or (row["label"] or "") != label:
+                    continue
+                if row["actual"] in ("starting", "running"):
                     raise ApiError(409, "label %r is already used by port %d"
                                    % (label, row["port"]),
                                    code="name_taken",
                                    hint="停掉旧实例后用 restart 复用，或换一个名字")
+                raise ApiError(409, "label %r belongs to a stopped instance "
+                                    "on port %d" % (label, row["port"]),
+                               code="name_reused",
+                               hint="用 us restart %s 复用原实例（同端口、同数据卷）；"
+                                    "要一台全新的机器，先 us rm %s 或换一个名字"
+                                    % (label, label))
         logp = self.log_path(port)
         rootfs = self.new_rootfs_dir(port)
         # The durable directory. A restart of this instance (same port, row
@@ -1280,7 +1314,7 @@ class Supervisor:
             os.path.basename(data_dir) if data_dir else "-"))
         self.db.set(port, stage="waiting_ready")
         started_at = time.time()
-        outcome, pid = self.wait_ready(port, started_at, proc.pid)
+        outcome, pid, rc = self.wait_ready(port, started_at, proc)
         log_name = os.path.basename(logp)
         log_hint = "用 us logs <name|uuid> 查看 %s 的最近输出" % log_name
         if outcome == "ready":
@@ -1289,14 +1323,16 @@ class Supervisor:
             return self.start_result(port, "running", pid)
         if outcome == "dead":
             message = "core exited before sshd was ready"
+            if rc is not None:
+                message += " (exit code %d)" % rc
             self.db.set(port, actual="failed", stopped_at=now_iso(),
                         note="%s - see %s" % (message, log_name),
                         stage="failed")
             self.db.event(port, "failed", message)
             self.release_data_dir(data_dir)
             return self.start_result(port, "failed", failure={
-                "code": "core_exited", "message": message,
-                "hint": log_hint, "log": log_name})
+                "code": "core_exited", "message": message, "exit_code": rc,
+                "hint": core_exit_hint(rc), "log": log_name})
         message = "sshd not ready within %ds" % self.grace
         self.db.set(port, actual="failed", stopped_at=now_iso(),
                     note="%s - see %s" % (message, log_name),
@@ -1654,6 +1690,16 @@ def make_handler(sup, token):
                     if parts[3] == "start":
                         name = row["label"] if row else None
                         require_name(name)  # an unnamed row must be renamed first
+                        if core_snapshot(sup.release).get(port, {}).get("alive"):
+                            # Starting a live machine would only spawn a second
+                            # core that loses the port race, then wait out the
+                            # TCP fallback and report the old pid - "success"
+                            # without restarting anything.
+                            raise ApiError(
+                                409, "instance %r is still running on port %d"
+                                % (name, port), code="already_running",
+                                hint="要重启先 us stop %s；us restart 只用于 "
+                                     "stopped/crashed/failed 的实例" % name)
                         if row:
                             sup.db.set(port, desired="running")
                         # No `data` here on purpose: start() reuses the directory

@@ -105,7 +105,7 @@ guest 还没 boot，第一次 ssh 仍可能被拒。现在由**真正监听的�
 | 宿主可见性 | 每实例一个目录 | `/run/vpsessiond` 是 host 的 `<release>/runtime/run/<port>`（该实例的 auth.pub、ready、vpshhd.log 都走它），daemon 直接看到文件出现；实例之间互不可见、不可写 |
 | daemon 启动 | `Supervisor.wait_ready()` | spawn 前先删掉同端口的旧标记；`start()` 等到标记出现才置 `running`（上限仍是 `STARTING_GRACE_S`） |
 | 兼容旧 guest | `READY_FALLBACK_S = 8` | live core 8 秒内没有标记、但 TCP 能连上 → 按就绪处理并**打日志**说明用了 TCP 兜底 |
-| 失败区分 | `start()` | core 先死 → `core exited before sshd was ready`；一直没就绪 → `sshd not ready within 25s`，两者都带实例日志路径 |
+| 失败区分 | `start()` | core 先死 → `core exited before sshd was ready (exit code N)`；一直没就绪 → `sshd not ready within 25s`；两者都带实例日志路径，前者另带 `failure.exit_code` 和 `core_exit_hint()` 对该码的解释 |
 | 观测 | `GET /api/instances` | 新增 `ssh_ready`（`actual == running` 且标记存在） |
 
 实测（2026-11-19，本机）：`us start` 1.35 s 返回，返回后**立即** `us exec` 成功；

@@ -131,6 +131,19 @@ def die(msg):
     sys.exit(1)
 
 
+def report_start_failure(data, ref, stream=sys.stdout):
+    """A start that came back 200 but did not come up carries its own reason.
+
+    Printing just "instance X: failed" throws away the daemon's answer - the
+    core's exit code and what it suggests - which is the difference between
+    "look at the log" and "something outside the guest ended it"."""
+    failure = data.get("failure") or {}
+    print("instance %s: %s" % (ref, failure.get("message") or data.get("actual")),
+          file=stream)
+    if failure.get("hint"):
+        print("  -> %s" % failure["hint"], file=stream)
+
+
 class UsError(Exception):
     """An API/transport failure that callers may want to report themselves."""
 
@@ -210,8 +223,7 @@ def cmd_start(rest):
     _, data = call("POST", "/api/instances",
                    {"name": a.name, "data": a.data})
     if data.get("actual") != "running":
-        print("instance %s: %s (see `us logs %s`)"
-              % (a.name, data.get("actual"), data.get("uuid") or a.name))
+        report_start_failure(data, a.name)
         sys.exit(1)
     # Print the identity first: callers confirm the uuid instead of a port.
     print(json.dumps({k: data.get(k) for k in
@@ -246,8 +258,7 @@ def cmd_restart(rest):
     a = p.parse_args(rest)
     _, data = call("POST", ref_path(a.ref, "/start"), {})
     if data.get("actual") != "running":
-        print("instance %s: %s (see `us logs %s`)"
-              % (a.ref, data.get("actual"), a.ref), file=sys.stderr)
+        report_start_failure(data, a.ref, sys.stderr)
         sys.exit(1)
     print(json.dumps({k: data.get(k) for k in
                       ("name", "uuid", "port", "actual", "data", "pid")},

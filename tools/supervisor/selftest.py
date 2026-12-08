@@ -131,6 +131,40 @@ def check_volume_browser(token, daemon_port, ref, dname, fails):
                    "volume browser returns no host paths")
 
 
+def unit_checks(release, fails):
+    """Diagnostics that need no daemon and no guest.
+
+    A core that leaves before it registers must be reported as 'dead' together
+    with its exit code: that number is what tells a host-side termination apart
+    from a guest failure (see core_exit_hint)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rvvm_supervisor", SUPERVISOR)
+    sup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sup)
+
+    probe = sup.Supervisor.__new__(sup.Supervisor)
+    probe.release = release
+    probe.grace = 25
+    probe.ready_present = lambda port: False
+
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+    started = time.time()
+    outcome, pid, rc = probe.wait_ready(1, started, proc)
+    proc.wait(timeout=5)
+    fails += check(outcome == "dead" and rc == 7 and pid is None,
+                   "an early exit is 'dead' with its exit code (got %s/%s/%s)"
+                   % (outcome, pid, rc))
+    fails += check(time.time() - started < 5,
+                   "the dead verdict is immediate, not the 25s grace")
+    hint = sup.core_exit_hint(7)
+    fails += check("7" in hint and "logs" in hint,
+                   "the hint names the exit code and the log (%r)" % hint)
+    if os.name == "nt":
+        fails += check("ACCESS_DENIED" in sup.core_exit_hint(5),
+                       "exit code 5 is reported as a host-side denial")
+    return fails
+
+
 def main():
     t0 = time.time()
     ap = argparse.ArgumentParser(description="supervisor selftest")
@@ -141,6 +175,10 @@ def main():
                     help="also run the exhaustive guest checks (~13s)")
     ap.add_argument("--token", default=None,
                     help="explicit token; otherwise read the generated file")
+    ap.add_argument("--probe", action="store_true",
+                    help="accepted so a test run is marked as one; the suite "
+                         "already uses its own temp DB, data root and port, so "
+                         "this changes nothing")
     args = ap.parse_args()
 
     release = os.path.abspath(args.release)
@@ -164,6 +202,8 @@ def main():
         f.write("HOSTFS-MARKER")
 
     fails = 0
+    fails = unit_checks(release, fails)
+    mark("unit checks", t0)
     proc = None
     items = []
     try:
@@ -276,6 +316,11 @@ def main():
 
         ref1 = items[0]["uuid"]
         ref2 = items[1]["uuid"] if len(items) > 1 else None
+        code, live = api(token, "POST", "/api/instances/%s/start" % ref1, {},
+                         port=args.daemon_port)
+        fails += check(code == 409 and live.get("code") == "already_running",
+                       "restarting a live instance is 409 (got %s %s)"
+                       % (code, live))
         p1 = items[0]["port"]
         p2 = items[1]["port"] if len(items) > 1 else p1
         try:
@@ -496,6 +541,13 @@ def main():
                     f.write("hello")
             check_volume_browser(token, args.daemon_port, ref1, dname, fails)
             mark("guest checks", t0)
+            api(token, "POST", "/api/instances/%s/stop" % ref1, {},
+                port=args.daemon_port)
+            code, reused = api(token, "POST", "/api/instances",
+                               {"name": "selftest"}, port=args.daemon_port)
+            fails += check(code == 409 and reused.get("code") == "name_reused",
+                           "a stopped name is not reused silently (got %s %s)"
+                           % (code, reused))
         finally:
             api(token, "DELETE", "/api/instances/%s" % ref1,
                 port=args.daemon_port)

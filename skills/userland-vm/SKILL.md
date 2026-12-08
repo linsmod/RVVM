@@ -205,6 +205,13 @@ guest root 的自带权限。要测这个能力，直起 core 时加
 - daemon 的启动参数随源码演进（例如新增 `--run-dir`）：core/supervisor 改动后没重建时，
   旧 exe 会以 `unexpected argument '--run-dir'` 立刻退出，`us start` 很快报
   `core exited before sshd was ready`（不是 25 秒超时），实例日志里就是那条 usage。
+- **`us start` 报 `core exited before sshd was ready (exit code 5)`**：这不是 core 崩了。
+  5 是 Windows `ERROR_ACCESS_DENIED`，实测于 2026-12-09：agent 用一次工具调用起 daemon、
+  下一次调用再 `us start` 时，沙箱会立刻终止新子进程——core 日志 0 字节、rootfs 空、
+  没有 `<rootfs>.lock`、没有 `.core` 注册表。同一个最小探测进程在“启动它的调用”存活期间
+  spawn 的 core 正常（6–10 s ready），调用一结束连普通 `python -c sleep` 子进程也变 rc=5。
+  绕法：daemon 用后台任务方式起，或把 daemon 启动和 `us start` 放在同一次调用里。
+  判据就是退出码——core 自己的退出码是 `ASH_EXIT_*`（64–70，`ash_core.h`）。
 - 网页 UI 必须填 token（顶部 action bar 的输入框，存在 localStorage）：值在
   `<release>/runtime/supervisor/token`，和 `us` 自动读的是同一个。
   页面结构为顶部 action bar + 左实例列表 / 中 `终端|DATA|日志` Tabs / 右属性 + 底部状态栏；
