@@ -123,6 +123,32 @@ python tools/supervisor/us.py doctor
 
 退出条件：fast/full 全绿，`us doctor` 在测试 daemon 上 OK，临时进程与目录已清理。
 
+### 用 supervisor 验证构建产物（2026-12-09 实战）
+
+适用：构建了新的 `rvvm_ash` / bundle 要在实例里验证；或改的是 `src/core/rvvm_user*`、
+guest samples，需要端到端跑一次。日常使用（起/用/收实例）见 `skills/userland-vm/SKILL.md`。
+
+- **daemon 和 core 用的是 exe 本体，不会热更新**：改完 C 代码先重建 release 树，再
+  `us start`。构建目录必须带 `bundle/` 才算可用；只编了 `bin` 的目录 daemon 会跳过。
+- 别用 `release.` 开头命名一次性试验树：daemon 会自动发现 `release.*`，不合格的会被跳过
+  并写日志（能跑，但会让人以为选错了树）。
+- supervisor 的启动参数会随源码演进（例如新增 `--run-dir`）：core/supervisor 没一起重建时，
+  旧 exe 会以 `unexpected argument '--run-dir'` 立刻退出，`us start` 很快报
+  `core exited before sshd was ready`，实例日志里就是那条 usage。
+- guest 二进制默认 strip（`GUEST_DEBUG=0`）；要 guest 行表按本文开头的构建命令追加
+  `GUEST_DEBUG=1`。
+- selftest：`python tools/supervisor/selftest.py --probe --release <test tree>`（约 18 s），
+  `--full` 加 guest 段（约 26 s）。**它会调用 `prune --yes`**：该树 `runtime/roots/` 下
+  所有停止实例的 rootfs 目录（凡 DB 里没有活端口记录的）都会被删掉——用专门的试验树，
+  别拿有你要保留的停止实例的树去跑。只改 supervisor 时先跑
+  `python -m py_compile tools/supervisor/supervisor.py tools/supervisor/us.py tools/supervisor/selftest.py`
+  和 `node --check tools/supervisor/web/app.js`。
+- 已知测试噪音（与改动无关）：`--memfs` 形态起不来；`tools/*_e2e.ps1` 在本机大面积 FAIL
+  （与 stash 基线一致）；`test_jobctl` 的 ctty 段 8 项基线 FAIL；`test_std` 的
+  `a dup(2) of stdout keeps its /proc link name` 是基线 FAIL；Windows 上 `statx` 返回 ENOSYS。
+- 实例启动失败先看退出码：`(exit code 5)` 是宿主侧终止（daemon 已不在活着的会话里），
+  不是 core 或 bundle；证据与复现见 `../issues/INDEX.md` 的 `[supervisor] [env]` 条。
+
 ## 坑（都是实际踩过的）
 
 - `third_party/tinyssh` 显示 193 个 `T`（typechange）不是真改动：upstream 的 symlink（`120000`，如根目录 `int*_optblocker.c -> cryptoint/…`、`tests/* -> ../…`）被当初的克隆工具解引用成了实体文件，diff 形态是「1 行链接目标 → 整文件内容」。2026-11-18 已修复：本机可建 symlink（Dev Mode）且子模块 `core.symlinks=true`，对这批路径 `git checkout --` 恢复成真 symlink 后，子模块状态 0 行；tinysshd 按显式清单直接编译这些路径，重建产物逐字节同尺寸、会话链路验证通过。若在无 symlink 权限的环境遇到同一噪音，用 `git ls-files -s` 过滤 `120000` 后 `update-index --skip-worktree` 遮罩（不重建 checkout，保留解引用内容）。
