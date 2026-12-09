@@ -20204,10 +20204,13 @@ static void* rvvm_user_thread_wrap(void* arg)
                 case 160: { // newuname
                     rvvm_info("sys_newuname(%lx)", a0);
                     if (a0) {
-                        // Just lie about the host details
                         struct uapi_new_utsname name = {
-                            .sysname = "Linux",
-                            .release = "6.6.6",
+                #if defined(_WIN32)
+                            .sysname = "RVVM/Userland-NT",
+                #else
+                            .sysname = "RVVM/Userland",
+                #endif
+                            .release = RVVM_VERSION " " __DATE__,
                             /* The host build's git describe is host metadata;
                              * the guest only needs a stable identity. */
                             .version = "RVVM userland",
