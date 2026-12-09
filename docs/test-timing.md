@@ -5,8 +5,8 @@
 
 | 测试 | 环境 | 实测 | 备注 |
 |---|---|---|---|
-| `tools/supervisor/selftest.py`（默认 fast） | Windows，独立测试 release + 7912 daemon，单实例 | 9.1 s（PASS，2026-12-09，含 `volume rm` 4 项）；历史 9.0 s / 17.5 s / 13.6 s / 6.3 s / 7.8 s | 2026-12-09 加入不依赖 VM 的 `unit_checks`（约 1.3 s：core 秒退必须报出退出码、rc=5 提示）、`already_running` / `name_reused` 防呆，以及 `volume rm` 的 attached 拒删 / dry run / blocked / 释放后删除；分段 daemon 2.5 s、实例 12.6 s、清理随机器负载波动较大 |
-| `tools/supervisor/selftest.py --full` | 同上，两实例并行 + 一次 ssh | 14.2 s（PASS，2026-12-09）；历史 26.1 s / 22.2 s / 12.7 s | 在 fast 基础上加 guest 侧 `/run` 隔离、`/persist` 写入、hostfs 拒绝、statfs/inode/uptime/uname；本次分段：guest 段与清理累计 14.2 s |
+| `tools/supervisor/selftest.py`（默认 fast） | Windows，独立测试 release + 7912 daemon，单实例 | 12.3 s（PASS，2026-12-09，含 `volume rm` 4 项 + 卷级 API/SSE 7 项）；历史 12.0 s / 9.1 s / 17.5 s | 2026-12-09 加入卷级只读 API 与 `tail`/SSE 检查（游标、reset、tail 尾行、追加跟随、流中删卷，约 3 s）；此前已有 `unit_checks`、`volume rm` 防呆；分段 daemon 2.5 s、实例约 9 s、清理 12 s |
+| `tools/supervisor/selftest.py --full` | 同上，两实例并行 + 一次 ssh | 18.0 s（PASS，2026-12-09）；历史 17.2 s / 14.2 s / 26.1 s | 在 fast 基础上加 guest 侧 `/run` 隔离、`/persist` 写入、hostfs 拒绝、statfs/inode/uptime/uname，以及卷级与实例级浏览器/`us tail` 对照；本次分段：guest 13.0 s、清理 18.0 s（累计时间） |
 | `tools/fs_selftest.ps1` | Windows | 未计时（PASS） | 90 checks，0 failures |
 | `tools/hostfs_selftest.ps1` | Windows | 未计时（PASS） | 150 checks，0 failures |
 | `/data/app/test_std/bin/test_std.exe` | `rvvm_user -prefix <rootfs> /test_std`（直接，不 ssh） | < 30 s（PASS） | 159 checks，0 failed，7 skipped；times/tms 5 项 PASS，statx 在 Windows SKIP。之前经 SSH/pty 时出现的 dup(2) 基线 FAIL 在直接运行下不复现 |

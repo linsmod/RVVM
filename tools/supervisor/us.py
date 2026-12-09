@@ -13,8 +13,14 @@ never touches the database, never spawns a core itself. Standard library only.
     us rm <name|uuid> [--purge]
     us logs <name|uuid> [-n N]
     us cat <name|uuid> [PATH]       print a file from /persist (default run.sh)
+    us tail <name|uuid> [PATH] [-n N] [-f]   follow a file from /persist
     us exec <name|uuid> <command...>
     us volumes
+    us volume ls <name> [PATH]      list a volume that has no instance row
+    us volume cat <name> [PATH]     print a file from a volume
+    us volume stat <name> [PATH]
+    us volume tail <name> [PATH] [-n N] [-f]
+    us volume get <name> PATH [-o FILE]
     us volume rm <name> [--yes]     delete one idle durable volume
     us prune [--yes]
     us health
@@ -149,13 +155,32 @@ class UsError(Exception):
     """An API/transport failure that callers may want to report themselves."""
 
 
+def _base_url():
+    return (OPTS["url"] or os.environ.get("US_URL") or
+            DEFAULT_URL).rstrip("/")
+
+
+def _error_text(e):
+    """Read one HTTPError body and turn it into the daemon's code+hint text."""
+    detail = e.read().decode("utf-8", "replace")
+    try:
+        payload = json.loads(detail)
+    except (ValueError, AttributeError):
+        return "%d %s" % (e.code, detail)
+    text = "%d %s" % (e.code, payload.get("error", detail))
+    if payload.get("code"):
+        text += " [%s]" % payload["code"]
+    if payload.get("hint"):
+        text += "\n  -> " + payload["hint"]
+    return text
+
+
 def try_call(method, path, body=None):
     """One HTTP round-trip; raises UsError instead of exiting.
 
     us doctor uses this so an unreachable daemon becomes a reported check
     rather than a CLI crash. Every other command goes through call()."""
-    url = (OPTS["url"] or os.environ.get("US_URL") or
-           DEFAULT_URL).rstrip("/")
+    url = _base_url()
     token = token_value()
     req = urllib.request.Request(url + path, method=method)
     if token:
@@ -169,19 +194,61 @@ def try_call(method, path, body=None):
             payload = r.read()
             return r.status, (json.loads(payload) if payload else {})
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")
-        try:
-            payload = json.loads(detail)
-        except (ValueError, AttributeError):
-            raise UsError("%d %s" % (e.code, detail))
-        text = "%d %s" % (e.code, payload.get("error", detail))
-        if payload.get("code"):
-            text += " [%s]" % payload["code"]
-        if payload.get("hint"):
-            text += "\n  -> " + payload["hint"]
-        raise UsError(text)
+        raise UsError(_error_text(e))
     except urllib.error.URLError as e:
         raise UsError("daemon unreachable at %s (%s)" % (url, e.reason))
+
+
+def call_raw(path):
+    """GET bytes (file download); errors carry the daemon's code+hint."""
+    url = _base_url()
+    req = urllib.request.Request(url + path)
+    token = token_value()
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise UsError(_error_text(e))
+    except urllib.error.URLError as e:
+        raise UsError("daemon unreachable at %s (%s)" % (url, e.reason))
+
+
+def sse_events(path):
+    """Yield (event, payload) from the daemon's SSE log stream.
+
+    Each connection is short by design (the server ends it after `timeout`);
+    the caller reconnects with its cursor, so the tail survives restarts."""
+    url = _base_url() + path
+    req = urllib.request.Request(url)
+    token = token_value()
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "text/event-stream")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            event, data = None, []
+            for raw in r:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not line:
+                    if event and data:
+                        yield event, json.loads("\n".join(data))
+                    event, data = None, []
+                    continue
+                if line.startswith(":"):
+                    continue
+                field, _, value = line.partition(":")
+                if value.startswith(" "):
+                    value = value[1:]
+                if field == "event":
+                    event = value
+                elif field == "data":
+                    data.append(value)
+    except urllib.error.HTTPError as e:
+        raise UsError(_error_text(e))
+    except urllib.error.URLError as e:
+        raise UsError("daemon unreachable at %s (%s)" % (_base_url(), e.reason))
 
 
 def call(method, path, body=None):
@@ -388,15 +455,82 @@ def cmd_prune(rest):
         sys.exit(1)
 
 
-def cmd_volume(rest):
-    p = argparse.ArgumentParser(prog="us volume", add_help=False)
-    p.add_argument("action", choices=["rm"])
+def volume_api(name, suffix=""):
+    return "/api/volumes/" + urllib.parse.quote(name, safe="") + suffix
+
+
+def print_text(data, path):
+    if data.get("binary"):
+        die("%s is binary; use `us volume get` or the web DATA page" % path)
+    text = data.get("text", "")
+    if data.get("truncated"):
+        print("... (preview truncated; use `us volume get` for the whole file)",
+              file=sys.stderr)
+    sys.stdout.write(text)
+    if text and not text.endswith("\n"):
+        sys.stdout.write("\n")
+
+
+def tail_volume(name, path, offset, lines, follow):
+    if not follow:
+        query = {"path": path, "follow": 0}
+        if offset is not None:
+            query["offset"] = offset
+        elif lines:
+            query["tail"] = lines
+        _, data = call("GET", volume_api(
+            name, "/tail?" + urllib.parse.urlencode(query)))
+        sys.stdout.write(data.get("text") or "")
+        return
+    cursor, ident, first = offset, None, True
+    if follow and cursor is None and lines == 0:
+        # tail -n 0 means "only what is appended from now": start at EOF.
+        _, st = call("GET", volume_api(
+            name, "/stat?" + urllib.parse.urlencode({"path": path})))
+        cursor = st.get("size") or 0
+    while True:
+        params = {"path": path, "follow": 1, "timeout": 20,
+                  "limit": 262144}
+        if first and offset is None and lines:
+            params["tail"] = lines
+        elif cursor is not None:
+            params["offset"] = cursor
+        if ident:
+            params["file_id"] = ident
+        first = False
+        try:
+            for event, payload in sse_events(volume_api(
+                    name, "/tail?" + urllib.parse.urlencode(params))):
+                if event == "gone":
+                    print("\nus: %s" % payload.get("reason", "volume is gone"),
+                          file=sys.stderr)
+                    return
+                if event == "reset":
+                    print("\nus: log rotated or truncated; following from the"
+                          " start", file=sys.stderr)
+                text = payload.get("text") or ""
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                ident = payload.get("file_id") or ident
+                cursor = payload.get("next", cursor)
+        except KeyboardInterrupt:
+            return
+        except BrokenPipeError:
+            return
+        except UsError as e:
+            die(str(e))
+        if cursor is None:
+            cursor = 0
+
+
+def cmd_volume_rm(rest):
+    p = argparse.ArgumentParser(prog="us volume rm", add_help=False)
     p.add_argument("name", help="volume name as shown by `us volumes`")
     p.add_argument("--yes", action="store_true",
                    help="actually delete it (default is a dry run)")
     a = p.parse_args(rest)
-    path = "/api/volumes/" + urllib.parse.quote(a.name, safe="") + \
-        ("?yes=1" if a.yes else "")
+    path = volume_api(a.name, "?yes=1" if a.yes else "")
     _, data = call("DELETE", path)
     size = data.get("bytes") or 0
     if data.get("dry_run"):
@@ -414,6 +548,106 @@ def cmd_volume(rest):
         print("  and %d more blocked path(s)" % (len(blocked) - 6))
     print("  stop what holds them, then run it again")
     sys.exit(1)
+
+
+def cmd_volume_ls(rest):
+    p = argparse.ArgumentParser(prog="us volume ls", add_help=False)
+    p.add_argument("name", help="volume name as shown by `us volumes`")
+    p.add_argument("path", nargs="?", default="")
+    a = p.parse_args(rest)
+    _, data = call("GET", volume_api(
+        a.name, "/fs?" + urllib.parse.urlencode({"path": a.path})))
+    entries = data.get("entries") or []
+    for e in entries:
+        print("%-4s %10d  %s" % (e.get("type"), e.get("size") or 0,
+                                e.get("path")))
+
+
+def cmd_volume_cat(rest):
+    p = argparse.ArgumentParser(prog="us volume cat", add_help=False)
+    p.add_argument("name")
+    p.add_argument("path", nargs="?", default="run.sh")
+    a = p.parse_args(rest)
+    _, data = call("GET", volume_api(
+        a.name, "/fs/file?" + urllib.parse.urlencode({"path": a.path})))
+    print_text(data, a.path)
+
+
+def cmd_volume_stat(rest):
+    p = argparse.ArgumentParser(prog="us volume stat", add_help=False)
+    p.add_argument("name")
+    p.add_argument("path", nargs="?", default="")
+    a = p.parse_args(rest)
+    _, data = call("GET", volume_api(
+        a.name, "/stat?" + urllib.parse.urlencode({"path": a.path})))
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def cmd_volume_tail(rest):
+    p = argparse.ArgumentParser(prog="us volume tail", add_help=False)
+    p.add_argument("name", help="volume name as shown by `us volumes`")
+    p.add_argument("path", nargs="?", default="run.log")
+    p.add_argument("-n", type=int, default=200,
+                   help="last N lines before following (default 200)")
+    p.add_argument("--offset", type=int, default=None,
+                   help="start at this byte offset instead of the tail")
+    p.add_argument("-f", "--follow", action="store_true",
+                   help="keep reading as the file grows (Ctrl+C to stop)")
+    a = p.parse_args(rest)
+    tail_volume(a.name, a.path, a.offset, a.n, a.follow)
+
+
+def cmd_volume_get(rest):
+    p = argparse.ArgumentParser(prog="us volume get", add_help=False)
+    p.add_argument("name")
+    p.add_argument("path")
+    p.add_argument("-o", "--output", metavar="FILE",
+                   help="write here instead of stdout")
+    a = p.parse_args(rest)
+    try:
+        blob = call_raw(volume_api(
+            a.name, "/fs/raw?" + urllib.parse.urlencode({"path": a.path})))
+    except UsError as e:
+        die(str(e))
+    if a.output:
+        with open(a.output, "wb") as f:
+            f.write(blob)
+        print("wrote %s (%d bytes)" % (a.output, len(blob)))
+    else:
+        sys.stdout.buffer.write(blob)
+
+
+VOLUME_COMMANDS = {"rm": cmd_volume_rm, "ls": cmd_volume_ls,
+                   "cat": cmd_volume_cat, "stat": cmd_volume_stat,
+                   "tail": cmd_volume_tail, "get": cmd_volume_get}
+
+
+def cmd_volume(rest):
+    if not rest or rest[0] in ("-h", "--help"):
+        print("usage: us volume ls|cat|stat|tail|get|rm ...")
+        return
+    action, args = rest[0], rest[1:]
+    fn = VOLUME_COMMANDS.get(action)
+    if not fn:
+        die("unknown volume action '%s' (try: %s)"
+            % (action, ", ".join(sorted(VOLUME_COMMANDS))))
+    fn(args)
+
+
+def cmd_tail(rest):
+    """Instance-shaped convenience: resolve the row to its volume name."""
+    p = argparse.ArgumentParser(prog="us tail", add_help=False)
+    p.add_argument("ref", help="instance name or uuid")
+    p.add_argument("path", nargs="?", default="run.log")
+    p.add_argument("-n", type=int, default=200)
+    p.add_argument("--offset", type=int, default=None)
+    p.add_argument("-f", "--follow", action="store_true")
+    a = p.parse_args(rest)
+    _, info = call("GET", ref_path(a.ref, "/inspect?fields=data"))
+    name = info.get("data")
+    if not name:
+        die("instance %s has no data volume; nothing to tail" % a.ref)
+    tail_volume(name, a.path, a.offset, a.n, a.follow)
 
 
 def cmd_health(_):
@@ -500,6 +734,7 @@ COMMANDS = {
     "rm": cmd_rm,
     "logs": cmd_logs,
     "cat": cmd_cat,
+    "tail": cmd_tail,
     "exec": cmd_exec,
     "volumes": cmd_volumes,
     "volume": cmd_volume,

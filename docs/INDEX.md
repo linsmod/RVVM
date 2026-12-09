@@ -13,8 +13,10 @@
 | `todo-fd-ownership.md` | 待办 | P1 fork 私有化 / P2 锚号独立 + poll 归类 / P3 删除剩余防御机制，含优先级、依赖与验收标准 |
 | `task-fd-ownership.md` | 执行 | fd 所有权改造的恢复点：起点状态、P1 精确改动点、验证命令、进度勾选。分支 `fd-ownership` |
 | `design-userland-supervisor.md` | 设计 | **不是现状**：userland supervisor（实例管理 daemon + SQLite + CLI）的架构、事实源与 reconcile、API 面、验收线。冻结于 2026-11-18 |
+| `design-userland-volume-api.md` | 设计 | **不是现状**：卷作为一等资源——卷级只读文件 API、字节游标、SSE 日志流、删除与并发语义、短开不持句柄。冻结于 2026-12-09 |
 | `todo-userland-supervisor.md` | 待办 | S1 daemon / S2 CLI（已完成）/ S3 web 后台，含风险与全局验收 |
 | `task-userland-supervisor.md` | 执行 | supervisor 预览的执行记录：交付物、验收结果、过程坑与遗留 |
+| `task-volume-api.md` | 执行 | 卷级 API 与日志流的自包含执行记录：P0 卷访问层、P1 tail/SSE、selftest、恢复点 |
 | `task-web-redesign.md` | 执行 | supervisor web 极简改版：布局、名字必填、日志 Tab、只读 DATA 文件浏览器的自包含恢复点 |
 | `task-supervisor-doctor.md` | 执行 | supervisor 产品化第一刀：`us doctor`、统一错误提示、真实启动阶段显示的自包含恢复点 |
 | `task-interruptible-waits.md` | 执行 | 让 guest 线程能从宿主阻塞调用（accept/recv/write）里被收掉：现状盘点、统一等待原语、验证记录；connect 试过回退 |

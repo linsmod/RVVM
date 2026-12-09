@@ -130,6 +130,97 @@ def check_volume_browser(token, daemon_port, ref, dname, fails):
     fails += check(no_host_paths(fs) and no_host_paths(file_data),
                    "volume browser returns no host paths")
 
+    # The volume is addressable on its own, not just through the row above.
+    code, vfs = api(token, "GET", "/api/volumes/%s/fs" % dname,
+                    port=daemon_port)
+    fails += check(code == 200 and any(
+        e.get("name") == "probe" for e in vfs.get("entries", [])),
+        "volume-scoped fs lists probe (got %s %s)" % (code, vfs))
+    code, vfile = api(token, "GET",
+                      "/api/volumes/%s/fs/file?path=probe" % dname,
+                      port=daemon_port)
+    fails += check(code == 200 and "hello" in vfile.get("text", ""),
+                   "volume-scoped fs reads probe (got %s %s)"
+                   % (code, vfile))
+    code, stat = api(token, "GET",
+                     "/api/volumes/%s/stat?path=probe" % dname,
+                     port=daemon_port)
+    fails += check(code == 200 and stat.get("size") == 5 and
+                   stat.get("file_id"),
+                   "volume stat reports size/file_id (got %s %s)"
+                   % (code, stat))
+    code, chunk = api(token, "GET",
+                      "/api/volumes/%s/fs/file?path=probe&offset=1&limit=3"
+                      % dname, port=daemon_port)
+    fails += check(code == 200 and chunk.get("text") == "ell" and
+                   chunk.get("next") == 4 and not chunk.get("reset"),
+                   "volume cursor read is offset-based (got %s %s)"
+                   % (code, chunk))
+    code, tl = api(token, "GET",
+                   "/api/instances/%s/tail?path=probe&follow=0&tail=5"
+                   % ref, port=daemon_port)
+    fails += check(code == 200 and "hello" in tl.get("text", ""),
+                   "instance tail reads through the volume (got %s %s)"
+                   % (code, tl))
+    cli = subprocess.run(
+        [sys.executable, os.path.join(HERE, "us.py"),
+         "--url", "http://127.0.0.1:%d" % daemon_port, "--token", token,
+         "tail", ref, "probe", "-n", "2"],
+        capture_output=True, text=True)
+    fails += check(cli.returncode == 0 and "hello" in cli.stdout,
+                   "us tail <ref> prints the file (%r)" % cli.stdout.strip())
+    code, _ = api(token, "GET",
+                  "/api/volumes/%s/fs?path=%s"
+                  % (dname, urllib.parse.quote("../x", safe="")),
+                  port=daemon_port)
+    fails += check(code == 400,
+                   "volume-scoped fs rejects ../x with 400 (got %s)" % code)
+    fails += check(no_host_paths(vfs) and no_host_paths(vfile) and
+                   no_host_paths(stat),
+                   "volume-scoped responses carry no host paths")
+
+
+def read_sse(token, daemon_port, path, want, timeout=10):
+    """Collect SSE events until want(events), the server closes, or timeout."""
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d%s" % (daemon_port, path))
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "text/event-stream")
+    events = []
+    event, data = None, []
+    with urllib.request.urlopen(req, timeout=timeout + 5) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line:
+                field, _, value = line.partition(":")
+                if value.startswith(" "):
+                    value = value[1:]
+                if field == "event":
+                    event = value
+                elif field == "data":
+                    data.append(value)
+                continue
+            if event and data:
+                events.append((event, json.loads("\n".join(data))))
+                if want(events):
+                    return events
+            event, data = None, []
+    return events
+
+
+def _append_after(path, text, delay):
+    time.sleep(delay)
+    with open(path, "a", encoding="ascii", newline="\n") as f:
+        f.write(text)
+
+
+def _delete_volume_after(token, daemon_port, path, delay):
+    time.sleep(delay)
+    try:
+        api(token, "DELETE", path + "?yes=1", port=daemon_port)
+    except (urllib.error.URLError, OSError):
+        pass
+
 
 def unit_checks(release, fails):
     """Diagnostics that need no daemon and no guest.
@@ -610,6 +701,49 @@ def main():
         fails += check(cli.returncode == 0 and "dry run" in cli.stdout,
                        "us volume rm dry run says so (%r)"
                        % cli.stdout.strip())
+        # Volume-scoped reads and a live stream: no instance row exists.
+        with open(os.path.join(odir, "run.log"), "w", encoding="ascii",
+                  newline="\n") as f:
+            f.write("l1\nl2\nl3\n")
+        code, chunk = api(token, "GET",
+                          "/api/volumes/%s/fs/file?path=free.txt"
+                          "&offset=1&limit=2" % orphan, port=args.daemon_port)
+        fails += check(code == 200 and chunk.get("text") == "re" and
+                       chunk.get("next") == 3 and not chunk.get("reset"),
+                       "volume cursor read is offset-based (got %s %s)"
+                       % (code, chunk))
+        code, stat = api(token, "GET",
+                         "/api/volumes/%s/stat?path=run.log" % orphan,
+                         port=args.daemon_port)
+        fails += check(code == 200 and stat.get("size") == 9 and
+                       stat.get("file_id"),
+                       "volume stat reports size/file_id (got %s %s)"
+                       % (code, stat))
+        code, past = api(token, "GET",
+                         "/api/volumes/%s/fs/file?path=run.log&offset=99"
+                         % orphan, port=args.daemon_port)
+        fails += check(code == 200 and past.get("reset") is True and
+                       "l1" in past.get("text", ""),
+                       "cursor past EOF resets to the start (got %s %s)"
+                       % (code, past))
+        code, last = api(token, "GET",
+                         "/api/volumes/%s/tail?path=run.log"
+                         "&follow=0&tail=2" % orphan, port=args.daemon_port)
+        fails += check(code == 200 and last.get("text") == "l2\nl3\n" and
+                       last.get("offset") == 3,
+                       "tail=N returns the last lines and their offset "
+                       "(got %s %s)" % (code, last))
+        runlog = os.path.join(odir, "run.log")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            ex.submit(_append_after, runlog, "l4\n", 1.0)
+            events = read_sse(
+                token, args.daemon_port,
+                "/api/volumes/%s/tail?path=run.log&follow=1&offset=9"
+                "&timeout=8" % orphan,
+                lambda evs: any("l4" in (p.get("text") or "")
+                                for _, p in evs))
+        fails += check(any("l4" in (p.get("text") or "") for _, p in events),
+                       "SSE tail follows an append (%s)" % (events,))
         held = open(os.path.join(odir, "held.log"), "rb")
         try:
             code, res = api(token, "DELETE", "/api/volumes/%s?yes=1" % orphan,
@@ -633,6 +767,31 @@ def main():
                        not os.path.exists(odir),
                        "volume rm removes the volume once it is free "
                        "(got %s %s)" % (code, res))
+
+        # A live stream must not hold the volume: deleting it ends the stream
+        # with `gone` instead of failing the delete.
+        orphan2 = "orphan2-" + os.urandom(4).hex()
+        odir2 = os.path.join(data_root, "volumes", orphan2)
+        os.makedirs(odir2)
+        with open(os.path.join(odir2, "run.log"), "w", encoding="ascii",
+                  newline="\n") as f:
+            f.write("x\n")
+        events = []
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                ex.submit(_delete_volume_after, token, args.daemon_port,
+                          "/api/volumes/%s" % orphan2, 1.0)
+                events = read_sse(
+                    token, args.daemon_port,
+                    "/api/volumes/%s/tail?path=run.log&follow=1&offset=2"
+                    "&timeout=8" % orphan2,
+                    lambda evs: any(kind == "gone" for kind, _ in evs))
+        except urllib.error.HTTPError as e:
+            events = [("http", {"error": "HTTP %d" % e.code})]
+        fails += check(any(kind == "gone" for kind, _ in events) and
+                       not os.path.exists(odir2),
+                       "a live stream does not block rm; it ends with gone "
+                       "(%s)" % (events,))
 
         code, _ = api(token, "POST", "/api/prune", {"yes": True},
                       port=args.daemon_port)

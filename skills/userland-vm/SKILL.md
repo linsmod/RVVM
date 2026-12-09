@@ -42,11 +42,16 @@ python tools/supervisor/us.py inspect probe            # 全部属性（JSON，�
 python tools/supervisor/us.py exec  probe "uname -a"   # 一次性命令（自动用 daemon 的 key）
 python tools/supervisor/us.py cat   probe              # 打印 /persist/run.sh（默认）
 python tools/supervisor/us.py cat   probe run.log      # 打印 /persist/run.log
+python tools/supervisor/us.py tail  probe run.log -n 40      # 最后 40 行
+python tools/supervisor/us.py tail  probe run.log -f         # 持续跟随（Ctrl+C）
 python tools/supervisor/us.py logs  probe -n 40        # 该实例的 core 日志
 python tools/supervisor/us.py restart probe            # 重启 stopped/crashed 实例，复用原卷
 python tools/supervisor/us.py stop  probe              # 停止（保留 rootfs 与记录）
 python tools/supervisor/us.py rm    probe              # 删除（rootfs/sidecar/run 清，数据卷保留）
 python tools/supervisor/us.py volume rm <卷名> --yes   # 定向删除一个无实例记录的残留卷
+python tools/supervisor/us.py volume ls <卷名>         # 按卷浏览（记录没了也行）
+python tools/supervisor/us.py volume tail <卷名> run.log -f
+python tools/supervisor/us.py volume get <卷名> <路径> -o out.bin
 ```
 
 - 名字格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；它同时是 guest 的
@@ -63,6 +68,10 @@ python tools/supervisor/us.py volume rm <卷名> --yes   # 定向删除一个无
 
 API 等价入口（要别的语言/脚本时）：`GET /api/health`、`/api/instances`、
 `POST /api/instances`、`POST /api/instances/<name|uuid>/exec`。
+卷级入口（实例记录不存在也可用）：`GET /api/volumes/<卷名>/fs|stat|tail`、
+`GET /api/volumes/<卷名>/fs/file?path=&offset=&limit=&raw=1`、
+`DELETE /api/volumes/<卷名>?yes=1`。`tail` 的 `follow=1` 是 SSE，游标是字节
+`offset`，断线/超时后带上次 `offset` 重连，不要自己算行号。
 **所有 API/WS 都要带 token**：HTTP `Authorization: Bearer <token>`，WS `?token=<token>`。
 
 ## 直接 ssh（不走 us.py 时）
@@ -148,7 +157,12 @@ supervisor 起的实例不带这个授权；宿主预挂载（如 `/run/vpsessio
   它不是 SysV/OpenRC init，别直接拿 Alpine 的 `openrc-run` 脚本跑；
   长驻程序在脚本末尾 `exec /persist/myapp`。
 - 查看：`us cat <ref>` 默认读 `run.sh`，`us cat <ref> run.log` 读钩子日志；
-  Web 的 DATA Tab 是同一个只读数据卷浏览器，guest 停机也能看。二进制请用 Web 下载。
+  `us tail <ref> run.log -f` 持续跟随；Web 的 DATA Tab 是同一个只读数据卷浏览器，
+  guest 停机也能看。二进制请用 `us volume get` 或 Web 下载。
+- **不要直接打开 `<data-root>/volumes/...` 下的文件**：宿主句柄会让
+  `us rm --purge` / `volume rm` 删不掉（Windows），也让日志查看方和卷生命周期
+  耦合。外部工具一律走卷 API / `us tail` / `us volume ...`；VM 活着走 guest 程序
+  或 API，记录没了仍可走卷 API。
 - DATA 的范围只有 `<data-root>/volumes/<name>-<uuid>/`（即 guest 的 `/persist`）；
   要看真实 guest 根，用终端 Tab / `vm` / `us exec`。
 - Web 不支持 SFTP；外部 SFTP 需要 guest 内装 `openssh-sftp-server`，当前镜像没做。

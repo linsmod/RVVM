@@ -26,6 +26,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -36,7 +37,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DAEMON_VERSION = "0.2.1"
+DAEMON_VERSION = "0.3.0"
 STARTING_GRACE_S = 25      # ceiling for a start, not the typical time: a core
                            # registers in ~2 s and its ssh answers right after
 READY_FALLBACK_S = 8       # by then a TCP connect may stand in for the marker
@@ -45,8 +46,14 @@ STOP_GRACE_S = 10
 EXEC_TIMEOUT_S = 60
 FS_READ_LIMIT = 65536      # inline preview cap; use raw=1 for the whole file
 FS_RAW_LIMIT = 8 * 1024 * 1024
+FS_STREAM_LIMIT = 1024 * 1024   # cap for one cursor/stream read request
+TAIL_WINDOW = 64 * 1024         # first window when collecting the last N lines
+TAIL_WINDOW_MAX = 16 * 1024 * 1024  # ceiling: a huge -n returns what fits
+STREAM_MAX = 16                 # concurrent log streams per daemon
 PORT_BASE = 7910           # 7900 is the dev/test port, instances start above it
 TOKEN_ENV = "SUPERVISOR_TOKEN"
+STREAM_SLOTS = threading.BoundedSemaphore(STREAM_MAX)
+
 
 # ---------------------------------------------------------------- utils
 
@@ -184,6 +191,24 @@ def remove_tree(path):
         if rel not in failures:
             failures.append(rel)
     return failures
+
+
+def valid_volume_name(name):
+    """A volume is one directory directly under the data root's volumes/."""
+    return (isinstance(name, str) and bool(name) and name not in (".", "..")
+            and name == name.strip() and os.path.basename(name) == name
+            and "\\" not in name and "/" not in name)
+
+
+def file_identity(st):
+    """Stable-enough id for cursor resets: dev:ino, or ctime when ino is 0.
+
+    Clients send it back so a rotated/replaced file is detected instead of
+    being read from a stale offset. ctime is the fallback for filesystems that
+    report no inode (some network shares on Windows)."""
+    if st.st_ino:
+        return "%x-%x" % (st.st_dev, st.st_ino)
+    return "t%x" % st.st_ctime_ns
 
 
 BUNDLE_NEEDS = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
@@ -1003,15 +1028,7 @@ class Supervisor:
         directory behind with no handle to it, and `prune` is all-or-nothing;
         this is the targeted handle. Guest data is what disappears, so the dry
         run is the default and an attached volume is refused, not guessed at."""
-        if not isinstance(name, str) or not name or name in (".", "..") or \
-                name != name.strip() or os.path.basename(name) != name:
-            raise ApiError(400, "bad volume name")
-        full = os.path.join(self.volumes_dir, name)
-        if os.path.realpath(os.path.dirname(full)) != \
-                os.path.realpath(self.volumes_dir):
-            raise ApiError(400, "bad volume name")
-        if not os.path.isdir(full):
-            raise ApiError(404, "no volume named %r" % name)
+        full = self.volume_dir_by_name(name)
         for row in self.db.instances():
             if row["data"] and os.path.basename(row["data"]) == name:
                 raise ApiError(409, "volume %r belongs to the instance on port "
@@ -1080,7 +1097,30 @@ class Supervisor:
         return target
 
     def fs_list(self, port, rel=""):
-        base = self.volume_dir(port)
+        return self.fs_list_at(self.volume_dir(port), rel)
+
+    def fs_read(self, port, rel):
+        return self.fs_read_at(self.volume_dir(port), rel)
+
+    def fs_raw(self, port, rel):
+        return self.fs_raw_at(self.volume_dir(port), rel)
+
+    # The volume is the resource; the instance above is only today's mount.
+    # These take a base directory so an orphan volume (no instance row) is
+    # reachable through the same code.
+
+    def volume_dir_by_name(self, name):
+        if not valid_volume_name(name):
+            raise ApiError(400, "bad volume name")
+        full = os.path.join(self.volumes_dir, name)
+        if os.path.realpath(os.path.dirname(full)) != \
+                os.path.realpath(self.volumes_dir):
+            raise ApiError(400, "bad volume name")
+        if not os.path.isdir(full):
+            raise ApiError(404, "no volume named %r" % name)
+        return os.path.realpath(full)
+
+    def fs_list_at(self, base, rel=""):
         target = self.volume_path(base, rel)
         if not os.path.isdir(target):
             raise ApiError(404, "not a directory")
@@ -1099,26 +1139,119 @@ class Supervisor:
                                              + [name])})
         return {"path": rel, "entries": entries}
 
-    def fs_read(self, port, rel):
-        base = self.volume_dir(port)
+    def fs_stat_at(self, base, rel):
+        target = self.volume_path(base, rel)
+        try:
+            if os.path.islink(target):
+                raise ApiError(404, "not a file")
+            st = os.stat(target)
+        except OSError:
+            raise ApiError(404, "not a file")
+        if not stat.S_ISREG(st.st_mode) and not stat.S_ISDIR(st.st_mode):
+            raise ApiError(404, "not a file")
+        return {"path": rel,
+                "type": "dir" if stat.S_ISDIR(st.st_mode) else "file",
+                "size": st.st_size if stat.S_ISREG(st.st_mode) else 0,
+                "mtime": int(st.st_mtime),
+                "file_id": file_identity(st)}
+
+    def read_chunk_at(self, base, rel, offset=0, limit=FS_READ_LIMIT,
+                      file_id=None):
+        """One cursor read; the handle never outlives the call.
+
+        A long-lived read handle is what makes `rm --purge` fail on Windows,
+        so stream readers reopen on every poll instead of holding the file."""
         target = self.volume_path(base, rel)
         if os.path.islink(target) or not os.path.isfile(target):
             raise ApiError(404, "not a file")
-        size = os.path.getsize(target)
-        with open(target, "rb") as f:
-            blob = f.read(FS_READ_LIMIT + 1)
-        truncated = len(blob) > FS_READ_LIMIT
         try:
-            text = blob[:FS_READ_LIMIT].decode("utf-8")
-            binary = False
-        except UnicodeDecodeError:
-            text = ""
-            binary = True
-        return {"path": rel, "text": text, "binary": binary,
-                "truncated": truncated, "size": size}
+            st = os.stat(target)
+            size = st.st_size
+            ident = file_identity(st)
+            reset = bool(file_id) and file_id != ident
+            try:
+                offset = int(offset)
+                limit = FS_READ_LIMIT if limit in (None, "") else int(limit)
+            except (TypeError, ValueError):
+                raise ApiError(400, "bad offset or limit")
+            limit = max(1, min(limit, FS_STREAM_LIMIT))
+            if offset < 0:
+                offset = max(0, size + offset)
+            if offset > size:
+                reset = True
+            if reset:
+                offset = 0
+            with open(target, "rb") as f:
+                f.seek(offset)
+                blob = f.read(limit)
+        except ApiError:
+            raise
+        except (OSError, ValueError):
+            raise ApiError(404, "not a file")
+        return {"path": rel, "offset": offset, "next": offset + len(blob),
+                "size": size, "file_id": ident, "reset": reset,
+                "text": blob.decode("utf-8", "replace"),
+                "binary": b"\x00" in blob}
 
-    def fs_raw(self, port, rel):
-        base = self.volume_dir(port)
+    def tail_lines_at(self, base, rel, n):
+        """The last @n lines, with the offset to continue following.
+
+        Grows a window from the tail instead of reading the whole file: logs
+        are the one thing here that can be hundreds of megabytes."""
+        target = self.volume_path(base, rel)
+        if os.path.islink(target) or not os.path.isfile(target):
+            raise ApiError(404, "not a file")
+        try:
+            st = os.stat(target)
+            size = st.st_size
+            ident = file_identity(st)
+            n = max(0, int(n))
+            window = min(size, TAIL_WINDOW)
+            while True:
+                start = size - window
+                with open(target, "rb") as f:
+                    f.seek(start)
+                    blob = f.read(window)
+                lines = blob.splitlines(keepends=True)
+                if start > 0:
+                    # The first element is the tail of a line we did not read
+                    # from its beginning; drop it rather than print half of it.
+                    lines = lines[1:]
+                if len(lines) >= n or start == 0 or window >= TAIL_WINDOW_MAX:
+                    break
+                window = min(size, window * 4, TAIL_WINDOW_MAX)
+        except (OSError, ValueError):
+            raise ApiError(404, "not a file")
+        selected = lines[-n:] if n else []
+        text = b"".join(selected)
+        offset = size - len(text)
+        return {"path": rel, "offset": offset, "next": size, "size": size,
+                "file_id": ident, "reset": False,
+                "text": text.decode("utf-8", "replace"),
+                "binary": b"\x00" in text}
+
+    def fs_read_at(self, base, rel, offset=None, limit=None):
+        """No offset keeps the old preview behaviour (first 64 KiB, strict
+        decode); an offset is a cursor read with reset/file_id."""
+        if offset is None:
+            target = self.volume_path(base, rel)
+            if os.path.islink(target) or not os.path.isfile(target):
+                raise ApiError(404, "not a file")
+            size = os.path.getsize(target)
+            with open(target, "rb") as f:
+                blob = f.read(FS_READ_LIMIT + 1)
+            truncated = len(blob) > FS_READ_LIMIT
+            try:
+                text = blob[:FS_READ_LIMIT].decode("utf-8")
+                binary = False
+            except UnicodeDecodeError:
+                text = ""
+                binary = True
+            return {"path": rel, "text": text, "binary": binary,
+                    "truncated": truncated, "size": size}
+        return self.read_chunk_at(base, rel, offset, limit or FS_READ_LIMIT)
+
+    def fs_raw_at(self, base, rel):
         target = self.volume_path(base, rel)
         if os.path.islink(target) or not os.path.isfile(target):
             raise ApiError(404, "not a file")
@@ -1649,6 +1782,92 @@ def make_handler(sup, token):
                 self.connection.close()
                 log_line("ws terminal closed port=%d" % port)
 
+        def _tail_stream(self, base, rel, qs):
+            """One volume file as a cursor/stream.
+
+            `follow=0` is a plain JSON chunk; `follow=1` is SSE. Every poll
+            opens and closes the file, so a live stream never holds a handle
+            and never stops the volume from being deleted."""
+            follow = qs.get("follow", ["1"])[0].lower() not in (
+                "0", "", "no", "false")
+            tail_n = int(qs.get("tail", ["0"])[0] or 0)
+            raw_offset = qs.get("offset", [None])[0]
+            offset = None if raw_offset in (None, "") else int(raw_offset)
+            limit = qs.get("limit", [str(FS_STREAM_LIMIT)])[0]
+            file_id = qs.get("file_id", [None])[0]
+            timeout = min(max(float(qs.get("timeout", ["20"])[0] or 20), 1), 30)
+
+            if not follow:
+                if tail_n > 0:
+                    return self._send(200, sup.tail_lines_at(base, rel, tail_n))
+                return self._send(200, sup.read_chunk_at(
+                    base, rel, 0 if offset is None else offset, limit, file_id))
+
+            if not STREAM_SLOTS.acquire(blocking=False):
+                return self._send(429, error_payload(
+                    429, "too many log streams",
+                    hint="关掉一些 us volume tail -f 再试"))
+            try:
+                first = (sup.tail_lines_at(base, rel, tail_n) if tail_n > 0
+                         else sup.read_chunk_at(
+                             base, rel, 0 if offset is None else offset,
+                             limit, file_id))
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                def emit(kind, payload):
+                    self.wfile.write(
+                        ("event: %s\nid: %d\ndata: %s\n\n"
+                         % (kind, payload.get("next", 0),
+                            json.dumps(payload, ensure_ascii=False)))
+                        .encode("utf-8"))
+                    self.wfile.flush()
+
+                if first.get("reset"):
+                    emit("reset", first)
+                if first.get("text"):
+                    emit("data", first)
+                cursor = first["next"]
+                ident = first.get("file_id")
+                deadline = time.time() + timeout
+                last_send = time.time()
+                while time.time() < deadline:
+                    try:
+                        chunk = sup.read_chunk_at(base, rel, cursor, limit,
+                                                 ident)
+                    except ApiError as e:
+                        if not os.path.isdir(base):
+                            reason = "volume is gone"
+                        elif e.status == 404:
+                            reason = "file is gone: %s" % rel
+                        else:
+                            reason = e.message
+                        emit("gone", {"reason": reason, "next": cursor})
+                        break
+                    ident = chunk.get("file_id") or ident
+                    cursor = chunk["next"]
+                    if chunk.get("reset"):
+                        emit("reset", chunk)
+                    if chunk.get("text"):
+                        emit("data", chunk)
+                        last_send = time.time()
+                    else:
+                        time.sleep(0.3)
+                        if time.time() - last_send >= 10:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            last_send = time.time()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                STREAM_SLOTS.release()
+
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -1712,6 +1931,34 @@ def make_handler(sup, token):
                     return self._send(200, {"instances": sup.reconcile()})
                 if path == "/api/volumes":
                     return self._send(200, {"volumes": sup.volumes()})
+                if len(parts) in (4, 5) and parts[:2] == ["api", "volumes"]:
+                    # A volume is the resource: reachable without an instance
+                    # row, which is what an orphaned volume needs. Names only.
+                    base = sup.volume_dir_by_name(
+                        urllib.parse.unquote(parts[2]))
+                    action = parts[3]
+                    default = "run.log" if action == "tail" else ""
+                    rel = qs.get("path", [default])[0]
+                    if action == "tail":
+                        return self._tail_stream(base, rel, qs)
+                    if action == "stat":
+                        return self._send(200, sup.fs_stat_at(base, rel))
+                    if len(parts) == 4 and action == "fs":
+                        return self._send(200, sup.fs_list_at(base, rel))
+                    if len(parts) == 5 and action == "fs" and \
+                            parts[4] in ("file", "raw"):
+                        if parts[4] == "raw" or qs.get(
+                                "raw", ["0"])[0].lower() in ("1", "true", "yes"):
+                            name, blob = sup.fs_raw_at(base, rel)
+                            return self._send_bytes(name, blob)
+                        return self._send(200, sup.fs_read_at(
+                            base, rel, qs.get("offset", [None])[0],
+                            qs.get("limit", [None])[0]))
+                if len(parts) == 4 and parts[:2] == ["api", "instances"] \
+                        and parts[3] == "tail":
+                    port = sup.resolve(parts[2])["port"]
+                    rel = qs.get("path", ["run.log"])[0]
+                    return self._tail_stream(sup.volume_dir(port), rel, qs)
                 if len(parts) == 4 and parts[:2] == ["api", "instances"] \
                         and parts[3] == "inspect":
                     fields = qs.get("fields", [""])[0]
@@ -1730,6 +1977,10 @@ def make_handler(sup, token):
                         if qs.get("raw", ["0"])[0].lower() in ("1", "true", "yes"):
                             name, blob = sup.fs_raw(port, rel)
                             return self._send_bytes(name, blob)
+                        if qs.get("offset", [None])[0] is not None:
+                            return self._send(200, sup.fs_read_at(
+                                sup.volume_dir(port), rel,
+                                qs["offset"][0], qs.get("limit", [None])[0]))
                         return self._send(200, sup.fs_read(port, rel))
                     if len(parts) == 4:
                         return self._send(200, sup.fs_list(port, rel))
