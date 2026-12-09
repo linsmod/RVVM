@@ -38,6 +38,7 @@
 | `fix-userland-orphan-lifetime.md` | 修复史 | 孤儿进程从 `/proc` 消失且 `kill` 不可达（父 ctx 销毁时唯一记录被释放）；被杀孤儿永久 `Z`；异常 trap 只结束线程 → 父 `wait4` 永久阻塞、回溯无上限刷日志 |
 | `fix-userland-sigaltstack-args.md` | 修复史 | `sigaltstack` 参数读成 a1/a2（应为 a0/a1）→ faulthandler 启动时把 24 字节零写进解释器 `.rodata`，零掉 `sysconf` 跳转表；`-X faulthandler` 下 `import _ctypes` SIGILL |
 | `task-winposix.md` | 执行 | winposix 抽取：W1–W3 已提交，W4 删除 mingw_compat、RVVM 只连 winposix 的恢复点与验证 |
+| `task-publish-test.md` | 执行 | 新增跨平台发布脚本 `tools/publish-TEST.py`：设计决策、qcmd TEST 环境、快照/校验/回滚的实测记录与恢复点 |
 | `INDEX.md` | 索引 | 本文件 |
 
 ## 仓库根目录的文档（历史位置，未迁入 docs/）

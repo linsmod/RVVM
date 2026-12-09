@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""publish-TEST.py - publish a versioned, verifiable Win32 TEST snapshot of RVVM.
+
+This is the release half of the pipeline. build_virtpass.ps1 compiles and leaves
+artifacts in a mutable release tree; this script turns them into an immutable
+snapshot under dist/TEST/<version>/, records what is in it, verifies it, and
+moves a small current.json pointer. A rollback only moves that pointer back.
+
+Why a separate step:
+  - the build tree is mutable: relinks replace exes, packers rewrite tarballs,
+    and in this repo dist/ is even used as a runtime directory (runtime/rootfs
+    and stray .err/.out logs). A publish has to be a fixed point.
+  - the host resolves bundle/ next to its own exe, so the snapshot must keep
+    the flat-binaries + bundle/ layout rather than collect loose files.
+
+TEST environment:
+  On this machine the build is driven from outside the agent sandbox with
+  `qcmd exec`, because the injected tsbx.dll kills MSYS2 cc1.exe at startup.
+  That is a property of the caller, not of this script: everything below is
+  plain subprocess/pathlib/tarfile and runs on Windows, Linux and macOS.
+
+Usage:
+    python tools/publish-TEST.py                       # build + publish (default)
+    python tools/publish-TEST.py --no-build            # publish an existing tree
+    python tools/publish-TEST.py --version v0.7-test1  # override the version
+    python tools/publish-TEST.py --build-dir <dir>     # source build tree
+    python tools/publish-TEST.py --dest <dir>          # publish root
+    python tools/publish-TEST.py --list
+    python tools/publish-TEST.py --verify <version>
+    python tools/publish-TEST.py --rollback <version>
+    python tools/publish-TEST.py --probe               # self-test, no build, no real dist
+    python tools/publish-TEST.py --replace             # allow overwriting a snapshot
+"""
+
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+DEFAULT_DEST = REPO / "dist" / "TEST"
+DEFAULT_BUILD_DIR = "release.windows.x86_64"
+BUNDLE_NAMES = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
+HOST_PREFIXES = ("rvvm_", "vp_")
+EXE_SUFFIXES = {".exe", ""}
+
+
+def die(msg):
+    sys.stderr.write("publish-TEST: %s\n" % msg)
+    raise SystemExit(1)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_checked(cmd, cwd):
+    print("[RUN] %s" % " ".join(str(c) for c in cmd))
+    proc = subprocess.run([str(c) for c in cmd], cwd=str(cwd))
+    if proc.returncode != 0:
+        die("command failed (exit %d): %s" % (proc.returncode, " ".join(str(c) for c in cmd)))
+
+
+def find_make(explicit=None):
+    if explicit:
+        return explicit
+    for name in ("mingw32-make", "make", "gmake"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in (
+        r"C:\msys64\mingw64\bin\mingw32-make.exe",
+        r"C:\msys64\usr\bin\make.exe",
+        r"D:\msys64\mingw64\bin\mingw32-make.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    die("make not found; pass --make <path>")
+
+
+def query_version(make_exe):
+    """Ask the Makefile for VERSION instead of reimplementing its git logic."""
+    cmd = [make_exe, "-s", "--eval=print-version: ; @echo $(VERSION)", "print-version"]
+    proc = subprocess.run([str(c) for c in cmd], cwd=str(REPO), text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        die("could not read VERSION from Makefile: %s" % (lines[-1] if lines else "no output"))
+    return lines[-1]
+
+
+def git_info():
+    def git(*args):
+        try:
+            proc = subprocess.run(["git"] + list(args), cwd=str(REPO), text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        except OSError:
+            return ""
+
+    return git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
+
+
+def resolve_build_dir(arg):
+    path = Path(arg)
+    return path if path.is_absolute() else REPO / path
+
+
+def do_build(build_dir_arg, jobs, make_exe):
+    """make dist already pulls in bin, pack-apps, pack-system and fetch-rootfs."""
+    run_checked([make_exe, "-j%d" % jobs, "BUILDDIR=%s" % build_dir_arg,
+                 "dist", "GUEST_DEBUG=0"], REPO)
+    build_dir = resolve_build_dir(build_dir_arg)
+    sdk = build_dir / "guest-sdk"
+    cache = build_dir / "bundle" / ".apkcache"
+    run_checked([sys.executable, str(HERE / "pack_sdk.py"),
+                 "--out", str(sdk), "--cache", str(cache)], REPO)
+
+
+def collect_entries(build_dir):
+    """Whitelist release files. Never copy dist/ wholesale: it is a runtime dir."""
+    if not build_dir.is_dir():
+        die("build tree not found: %s" % build_dir)
+
+    entries = []
+    for path in sorted(build_dir.iterdir()):
+        if not path.is_file():
+            continue
+        is_host = (path.name.startswith(HOST_PREFIXES)
+                   and path.suffix.lower() in EXE_SUFFIXES)
+        if is_host or path.suffix.lower() == ".dll":
+            entries.append((path.name, path))
+
+    hosts = [rel for rel, _ in entries if rel.startswith(HOST_PREFIXES)]
+    if not hosts:
+        die("no host binaries found in %s" % build_dir)
+
+    bundle = build_dir / "bundle"
+    for name in BUNDLE_NAMES:
+        path = bundle / name
+        if not path.is_file() or path.stat().st_size == 0:
+            die("missing or empty bundle file: %s" % path)
+        entries.append(("bundle/" + name, path))
+
+    sdk = build_dir / "guest-sdk"
+    if not sdk.is_dir():
+        die("guest-sdk not found: %s (run the build or pass --no-build after pack_sdk.py)" % sdk)
+    for path in sorted(sdk.rglob("*")):
+        if path.is_file():
+            entries.append(("guest-sdk/" + path.relative_to(sdk).as_posix(), path))
+
+    return entries
+
+
+def build_manifest(version, version_source, build_dir, entries):
+    files = []
+    for rel, src in entries:
+        files.append({"path": rel, "size": src.stat().st_size, "sha256": sha256_file(src)})
+    files.sort(key=lambda item: item["path"])
+    commit, dirty = git_info()
+    return {
+        "env": "TEST",
+        "version": version,
+        "version_source": version_source,
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "created_at": now_iso(),
+        "build_tree": build_dir.name,
+        "files": files,
+    }
+
+
+def stage(snapshot, entries):
+    for rel, src in entries:
+        dst = snapshot / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(src), str(dst))
+
+
+def write_snapshot(snapshot, entries, manifest):
+    snapshot.mkdir(parents=True, exist_ok=True)
+    stage(snapshot, entries)
+    (snapshot / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (snapshot / "SHA256SUMS").write_text(
+        "".join("%s  %s\n" % (item["sha256"], item["path"]) for item in manifest["files"]),
+        encoding="utf-8")
+
+
+def verify_snapshot(snapshot):
+    """Return (ok, errors). Checks sizes, hashes, checksum file and tar readability."""
+    errors = []
+    manifest_path = snapshot / "manifest.json"
+    if not manifest_path.is_file():
+        return False, ["missing manifest.json"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        return False, ["manifest.json unreadable: %s" % exc]
+
+    for item in manifest.get("files", []):
+        rel = item.get("path", "")
+        path = snapshot / rel
+        if not path.is_file():
+            errors.append("missing %s" % rel)
+            continue
+        size = path.stat().st_size
+        if size != item.get("size"):
+            errors.append("size mismatch %s (%d != %s)" % (rel, size, item.get("size")))
+        digest = sha256_file(path)
+        if digest != item.get("sha256"):
+            errors.append("sha256 mismatch %s" % rel)
+
+    sums_path = snapshot / "SHA256SUMS"
+    if not sums_path.is_file():
+        errors.append("missing SHA256SUMS")
+    else:
+        expected = ["%s  %s" % (item.get("sha256"), item.get("path"))
+                    for item in manifest.get("files", [])]
+        actual = [line.rstrip("\r\n") for line in
+                  sums_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if sorted(actual) != sorted(expected):
+            errors.append("SHA256SUMS does not match manifest.json")
+
+    for name in BUNDLE_NAMES:
+        path = snapshot / "bundle" / name
+        if path.is_file():
+            try:
+                with tarfile.open(str(path), "r:gz") as tar:
+                    tar.getmembers()
+            except (tarfile.TarError, OSError) as exc:
+                errors.append("bundle tar unreadable %s: %s" % (name, exc))
+
+    return not errors, errors
+
+
+def read_current(dest):
+    path = dest / "current.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+
+
+def set_current(dest, version):
+    dest.mkdir(parents=True, exist_ok=True)
+    data = {"env": "TEST", "version": version, "updated_at": now_iso()}
+    tmp = dest / "current.json.tmp"
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(dest / "current.json"))
+
+
+def list_versions(dest):
+    if not dest.is_dir():
+        return []
+    return sorted(p.name for p in dest.iterdir()
+                  if p.is_dir() and not p.name.startswith("."))
+
+
+def check(name, ok, detail=None):
+    if ok:
+        print("PASS %s" % name)
+        return True
+    suffix = " - " + "; ".join(str(d) for d in detail) if detail else ""
+    print("FAIL %s%s" % (name, suffix))
+    return False
+
+
+def probe():
+    """Full stage/manifest/verify/rollback cycle on fake artifacts in a temp dir."""
+    failures = 0
+
+    def expect(name, ok, detail=None):
+        nonlocal failures
+        if not check(name, ok, detail):
+            failures += 1
+
+    with tempfile.TemporaryDirectory(prefix="publish-test-probe-") as td:
+        root = Path(td)
+        src = root / "build"
+        dest = root / "TEST"
+        src.mkdir()
+        (src / "rvvm_winhost_x86_64.exe").write_bytes(b"MZ fake host\n")
+        (src / "rvvm_user_x86_64.exe").write_bytes(b"fake user\n")
+        (src / "vp_x86_64.exe").write_bytes(b"fake vp\n")
+        (src / "libgcc_s_seh-1.dll").write_bytes(b"fake dll\n")
+        (src / "librvvm.a").write_bytes(b"must not be collected\n")
+        (src / "dist").mkdir()
+        (src / "dist" / "user-runtime.log").write_text("must not be collected\n", encoding="utf-8")
+
+        bundle = src / "bundle"
+        bundle.mkdir()
+        for name in BUNDLE_NAMES:
+            with tarfile.open(str(bundle / name), "w:gz") as tar:
+                info = tarfile.TarInfo("marker")
+                payload = name.encode("utf-8")
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+
+        sdk = src / "guest-sdk" / "usr" / "include"
+        sdk.mkdir(parents=True)
+        (sdk / "curl.h").write_text("/* fake header */\n", encoding="utf-8")
+
+        entries = collect_entries(src)
+        rels = [rel for rel, _ in entries]
+        expect("probe: host binaries collected", any(r.startswith("rvvm_") for r in rels))
+        expect("probe: DLL collected", any(r.endswith(".dll") for r in rels))
+        expect("probe: static library excluded", all("librvvm.a" not in r for r in rels))
+        expect("probe: dist runtime junk excluded", all("user-runtime.log" not in r for r in rels))
+        expect("probe: guest-sdk collected", any(r.startswith("guest-sdk/") for r in rels))
+
+        v1 = "v0.0-probe"
+        snap = dest / v1
+        write_snapshot(snap, entries, build_manifest(v1, "override", src, entries))
+        ok, errors = verify_snapshot(snap)
+        expect("probe: fresh snapshot verifies", ok, errors)
+        set_current(dest, v1)
+        expect("probe: current set", read_current(dest)["version"] == v1)
+        expect("probe: list finds snapshot", v1 in list_versions(dest))
+
+        victim = snap / "rvvm_winhost_x86_64.exe"
+        victim.write_bytes(b"corrupted\n")
+        ok, errors = verify_snapshot(snap)
+        expect("probe: corruption detected", not ok and any("sha256" in e for e in errors), errors)
+        stage(snap, [(rel, path) for rel, path in entries if rel == "rvvm_winhost_x86_64.exe"])
+        ok, errors = verify_snapshot(snap)
+        expect("probe: restored snapshot verifies", ok, errors)
+
+        v2 = "v0.0-probe-2"
+        snap2 = dest / v2
+        write_snapshot(snap2, entries, build_manifest(v2, "override", src, entries))
+        set_current(dest, v2)
+        expect("probe: current advanced", read_current(dest)["version"] == v2)
+        set_current(dest, v1)
+        expect("probe: rollback works", read_current(dest)["version"] == v1)
+
+    print("probe: %d failure(s)" % failures)
+    return 0 if failures == 0 else 1
+
+
+def publish(args):
+    make_exe = find_make(args.make)
+    if args.version:
+        version, source = args.version, "override"
+    else:
+        version, source = query_version(make_exe), "make"
+
+    if not args.no_build:
+        do_build(args.build_dir, args.jobs, make_exe)
+
+    build_dir = resolve_build_dir(args.build_dir)
+    entries = collect_entries(build_dir)
+    dest = Path(args.dest)
+    snapshot = dest / version
+    if snapshot.exists() and not args.replace:
+        die("snapshot already exists: %s (pass --replace to overwrite)" % snapshot)
+    if snapshot.exists():
+        shutil.rmtree(str(snapshot))
+
+    manifest = build_manifest(version, source, build_dir, entries)
+    write_snapshot(snapshot, entries, manifest)
+    ok, errors = verify_snapshot(snapshot)
+    if not ok:
+        die("snapshot failed verification: %s" % "; ".join(errors))
+    set_current(dest, version)
+
+    total = sum(item["size"] for item in manifest["files"])
+    print("[PUBLISH] env=TEST version=%s files=%d bytes=%d" %
+          (version, len(manifest["files"]), total))
+    print("[PUBLISH] snapshot: %s" % snapshot)
+    print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", version))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Publish a versioned TEST snapshot of RVVM.")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--probe", action="store_true", help="self-test with fake artifacts")
+    action.add_argument("--list", action="store_true", help="list snapshots and current pointer")
+    action.add_argument("--verify", metavar="VERSION", help="verify one snapshot")
+    action.add_argument("--rollback", metavar="VERSION", help="point current at an older snapshot")
+    parser.add_argument("--version", metavar="VERSION", help="override VERSION from the Makefile")
+    parser.add_argument("--build-dir", default=DEFAULT_BUILD_DIR, help="source build tree")
+    parser.add_argument("--dest", default=str(DEFAULT_DEST), help="publish root")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="make parallel jobs")
+    parser.add_argument("--make", help="make executable (auto-detected by default)")
+    parser.add_argument("--no-build", action="store_true", help="skip build, publish existing tree")
+    parser.add_argument("--replace", action="store_true", help="overwrite an existing snapshot")
+    args = parser.parse_args()
+
+    if args.probe:
+        return probe()
+
+    dest = Path(args.dest)
+    if args.list:
+        current = read_current(dest)
+        active = current.get("version") if current else "(none)"
+        print("current: %s" % active)
+        for version in list_versions(dest):
+            print("%s %s" % ("*" if version == active else " ", version))
+        return 0
+
+    if args.verify:
+        snapshot = dest / args.verify
+        if not snapshot.is_dir():
+            die("snapshot not found: %s" % snapshot)
+        ok, errors = verify_snapshot(snapshot)
+        check("verify %s" % args.verify, ok, errors)
+        return 0 if ok else 1
+
+    if args.rollback:
+        if not (dest / args.rollback).is_dir():
+            die("snapshot not found: %s" % (dest / args.rollback))
+        set_current(dest, args.rollback)
+        print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", args.rollback))
+        return 0
+
+    return publish(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
