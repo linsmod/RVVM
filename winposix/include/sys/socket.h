@@ -38,6 +38,7 @@
 #endif
 
 #include <sys/types.h>
+#include <sys/uio.h> /* struct iovec */
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,11 +60,6 @@ struct sockaddr {
 struct sockaddr_storage {
     unsigned short ss_family;
     char           __ss_pad[126];
-};
-
-struct iovec {
-    void*  iov_base;
-    size_t iov_len;
 };
 
 struct msghdr {

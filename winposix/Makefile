@@ -26,7 +26,7 @@ CPPFLAGS ?=
 ALL_CPPFLAGS := $(CPPFLAGS) $(INCLUDES)
 ALL_CFLAGS   := $(CFLAGS) $(WARN) -std=gnu11
 
-SRCS := winposix_util.c winposix_socket.c winposix_shim.c
+SRCS := winposix_util.c winposix_socket.c winposix_fs.c winposix_misc.c winposix_shim.c
 OBJS := $(SRCS:%.c=$(BUILD)/obj/%.o)
 
 .PHONY: all lib test clean

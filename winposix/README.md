@@ -19,7 +19,7 @@ twice. This is one translation, tested once.
 | Memory | `mmap()`/`munmap()`/`mprotect()`/`madvise()` | anonymous via `VirtualAlloc`, file-backed via `CreateFileMapping` + `MapViewOfFileEx` |
 | Polling | `poll()`, `select()`, `epoll_create1()/epoll_ctl()/epoll_wait()` | epoll is emulated over `poll()` |
 | Threads | `wp_thread_create/join/detach`, `wp_futex_wait/wake`, `wp_event_t`, `wp_sleep_ns` | `CreateThread` + Win32 events; no CRT-per-thread init (see below) |
-| Misc | `getrandom()`, `memfd_create()`, `pipe()/pipe2()`, `clock_gettime`, `fsync` | |
+| Misc | `getrandom()`, `memfd_create()`, `pipe()/pipe2()`, `clock_gettime`, `fsync`, `mkdtemp()/mkstemp()` | |
 
 ## What it does not do
 
@@ -47,6 +47,10 @@ mingw32-make          # libwinposix.a + selftest
 mingw32-make test     # build and run the selftest
 mingw32-make clean
 ```
+
+The selftest covers every layer that is wired up so far: socketpair,
+readiness timeout, TCP loopback, files/directories/stat, mmap, pipe + poll and
+vector I/O. It prints one line per check and exits non-zero on any failure.
 
 ## Using it from another project
 

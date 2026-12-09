@@ -9,9 +9,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #include <winposix.h>
 #include <winposix_socket.h>
@@ -140,6 +145,151 @@ static void stage_tcp(void)
     wp_socket_close(listener);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Stage 4: files and directories                                     */
+/* ------------------------------------------------------------------ */
+
+static void stage_files(void)
+{
+    char dir[] = "wp_selftest_dir_XXXXXX";
+    char path[512];
+    struct wp_stat st;
+    char buf[32] = {0};
+    int fd;
+
+    printf("files\n");
+
+    if (mkdtemp(dir) == NULL) {
+        printf("  FAIL mkdtemp\n");
+        failures++;
+        return;
+    }
+    printf("  ok   mkdtemp -> %s\n", dir);
+
+    snprintf(path, sizeof(path), "%s\\hello.txt", dir);
+    fd = open(path, O_CREAT | O_WRONLY | O_BINARY, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "winposix", 8) == 8);
+    CHECK(close(fd) == 0);
+
+    CHECK(wp_fstat(fd, &st) != 0); /* closed fd: must fail, not crash */
+    fd = open(path, O_RDONLY | O_BINARY);
+    CHECK(fd >= 0);
+    CHECK(wp_fstat(fd, &st) == 0);
+    CHECK(st.st_size == 8);
+    CHECK((st.st_mode & 0170000) == 0100000); /* S_IFREG */
+    CHECK(read(fd, buf, sizeof(buf)) == 8);
+    CHECK(memcmp(buf, "winposix", 8) == 0);
+    close(fd);
+
+    CHECK(wp_stat(path, &st) == 0);
+    CHECK(st.st_size == 8);
+    CHECK(wp_stat(dir, &st) == 0);
+    CHECK((st.st_mode & 0170000) == 0040000); /* S_IFDIR from the handle */
+
+    /* A directory opened through the CRT is refused on Windows; openat() is
+     * the layer's answer, and getdents64 walks it. */
+    fd = openat(AT_FDCWD, dir, O_RDONLY | O_DIRECTORY, 0);
+    printf("  info openat(dir) -> %d\n", fd);
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 5: mmap                                                      */
+/* ------------------------------------------------------------------ */
+
+static void stage_mmap(void)
+{
+    char* p;
+    const size_t len = 64 * 1024;
+
+    printf("mmap\n");
+    p = (char*)mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    if (p == MAP_FAILED) {
+        return;
+    }
+    memset(p, 0x5A, len);
+    CHECK(p[0] == 0x5A);
+    CHECK(p[len - 1] == 0x5A);
+    CHECK(mprotect(p, len, PROT_READ) == 0);
+    CHECK(p[1234] == 0x5A);
+    CHECK(munmap(p, len) == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 6: poll over a pipe                                          */
+/* ------------------------------------------------------------------ */
+
+static void stage_pipe(void)
+{
+    int fds[2] = {-1, -1};
+    struct pollfd p;
+    int rc;
+
+    printf("pipe + poll\n");
+    CHECK(pipe(fds) == 0);
+    if (fds[0] < 0) {
+        return;
+    }
+
+    p.fd = fds[0];
+    p.events = POLLIN;
+    p.revents = 0;
+    rc = wp_poll(&p, 1, 50);
+    CHECK(rc == 0); /* nothing written yet */
+
+    CHECK(write(fds[1], "abc", 3) == 3);
+    p.revents = 0;
+    rc = wp_poll(&p, 1, 1000);
+    CHECK(rc == 1);
+    CHECK((p.revents & POLLIN) != 0);
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 7: vector I/O                                                */
+/* ------------------------------------------------------------------ */
+
+static void stage_iov(void)
+{
+    int fds[2] = {-1, -1};
+    struct iovec wv[2], rv[2];
+    char a[4] = {0}, b[4] = {0};
+    const char* x = "AB";
+    const char* y = "CD";
+
+    printf("vector I/O\n");
+    CHECK(pipe(fds) == 0);
+    if (fds[0] < 0) {
+        return;
+    }
+    wv[0].iov_base = (void*)x;
+    wv[0].iov_len = 2;
+    wv[1].iov_base = (void*)y;
+    wv[1].iov_len = 2;
+    CHECK(writev(fds[1], wv, 2) == 4);
+
+    rv[0].iov_base = a;
+    rv[0].iov_len = 2;
+    rv[1].iov_base = b;
+    rv[1].iov_len = 2;
+    CHECK(readv(fds[0], rv, 2) == 4);
+    CHECK(memcmp(a, "AB", 2) == 0);
+    CHECK(memcmp(b, "CD", 2) == 0);
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(void)
 {
     wp_winposix_init();
@@ -147,6 +297,10 @@ int main(void)
     stage_socketpair();
     stage_wait();
     stage_tcp();
+    stage_files();
+    stage_mmap();
+    stage_pipe();
+    stage_iov();
 
     printf("\n%s (%d failure(s))\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
