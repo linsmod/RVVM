@@ -20,6 +20,8 @@
 
 #include <winposix.h>
 #include <winposix_socket.h>
+#include <winposix_thread.h>
+#include <winposix_util.h>
 
 /* send/recv are POSIX names the socket header does not redirect (only the
  * socket-management calls are); spell them out via the layer's data path. */
@@ -290,6 +292,146 @@ static void stage_iov(void)
     close(fds[1]);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Stage 8: threads and futex                                         */
+/* ------------------------------------------------------------------ */
+
+#define NTHREADS 4
+#define NPUSHES 1000
+
+static uint32_t counter_word;
+static uint32_t futex_word;
+static uint32_t futex_ready;
+
+static void* push_worker(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < NPUSHES; i++) {
+        /* Read-modify-write must be atomic: 4 threads x 1000 pushes is the
+         * classic lost-update test. */
+        for (;;) {
+            uint32_t old = wp_atomic_load_u32(&counter_word);
+            if (wp_atomic_cas_u32(&counter_word, old, old + 1)) {
+                break;
+            }
+        }
+        wp_atomic_add_u32(&futex_word, 1);
+        wp_futex_wake(&futex_word, 1);
+        wp_thread_yield();
+    }
+    return (void*)(size_t)NPUSHES;
+}
+
+static void* wait_worker(void* arg)
+{
+    uint32_t seen = 0;
+    (void)arg;
+    wp_atomic_store_u32(&futex_ready, 1);
+    while (seen < NTHREADS * NPUSHES) {
+        uint32_t cur = wp_atomic_load_u32(&futex_word);
+        if (cur != seen) {
+            seen = cur;
+            continue;
+        }
+        /* Wait for the word to change; the predicate is re-checked after
+         * every wake, so a missed wake costs one more wait, never a spin
+         * forever. */
+        wp_futex_wait(&futex_word, seen, 5000000000ULL);
+    }
+    return (void*)(size_t)seen;
+}
+
+static void stage_threads(void)
+{
+    wp_thread_t* workers[NTHREADS];
+    wp_thread_t* waiter;
+    uint64_t     started = wp_uptime_ms();
+
+    printf("threads + futex\n");
+    wp_atomic_store_u32(&futex_word, 0);
+    wp_atomic_store_u32(&counter_word, 0);
+    wp_atomic_store_u32(&futex_ready, 0);
+
+    waiter = wp_thread_create(wait_worker, NULL, 0);
+    CHECK(waiter != NULL);
+
+    /* Let the waiter park before the producers start, so that at least one
+     * wait actually blocks. */
+    for (int i = 0; i < 200 && !wp_atomic_load_u32(&futex_ready); i++) {
+        wp_sleep_ms(1);
+    }
+    CHECK(wp_atomic_load_u32(&futex_ready) == 1);
+
+    for (int i = 0; i < NTHREADS; i++) {
+        workers[i] = wp_thread_create(push_worker, NULL, 0);
+        CHECK(workers[i] != NULL);
+    }
+    for (int i = 0; i < NTHREADS; i++) {
+        if (workers[i]) {
+            CHECK(wp_thread_join(workers[i]) == (void*)(size_t)NPUSHES);
+        }
+    }
+    if (waiter) {
+        CHECK(wp_thread_join(waiter) == (void*)(size_t)(NTHREADS * NPUSHES));
+    }
+
+    CHECK(wp_atomic_load_u32(&counter_word) == (uint32_t)(NTHREADS * NPUSHES));
+    CHECK(wp_atomic_load_u32(&futex_word) == (uint32_t)(NTHREADS * NPUSHES));
+    printf("  info %llu ms\n", (unsigned long long)(wp_uptime_ms() - started));
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 9: event + sleep precision                                   */
+/* ------------------------------------------------------------------ */
+
+static wp_event_t wake_event;
+static uint64_t   waker_stamp;
+
+static void* waker_thread(void* arg)
+{
+    (void)arg;
+    wp_sleep_ms(20);
+    waker_stamp = wp_uptime_ms();
+    wp_event_wake(&wake_event);
+    return NULL;
+}
+
+static void stage_event(void)
+{
+    wp_thread_t* t;
+    uint64_t     began;
+    bool         woke;
+
+    printf("event + sleep\n");
+    wp_event_init(&wake_event);
+
+    began = wp_uptime_ms();
+    t = wp_thread_create(waker_thread, NULL, 0);
+    CHECK(t != NULL);
+    woke = wp_event_wait(&wake_event, 1000000000ULL);
+    CHECK(woke);
+    printf("  info waited %llu ms, woken at +%llu ms\n",
+           (unsigned long long)(wp_uptime_ms() - began),
+           (unsigned long long)(waker_stamp - began));
+    CHECK(wp_uptime_ms() - began < 200); /* not a pathological wait */
+    if (t) {
+        wp_thread_join(t);
+    }
+
+    /* Already-signalled event: must return at once, not block. */
+    wp_event_wake(&wake_event);
+    CHECK(wp_event_wait(&wake_event, 0));
+
+    /* GetTickCount64() resolves to ~15.6 ms by default, so a 5 ms sleep can
+     * legitimately read back as 0 or 16 depending on where the tick boundary
+     * falls. The wait must not return early; the upper bound is what can be
+     * asserted without a high-resolution clock. */
+    began = wp_uptime_ms();
+    wp_sleep_ms(5);
+    CHECK(wp_uptime_ms() - began <= 100);
+}
+
 int main(void)
 {
     wp_winposix_init();
@@ -301,6 +443,8 @@ int main(void)
     stage_mmap();
     stage_pipe();
     stage_iov();
+    stage_threads();
+    stage_event();
 
     printf("\n%s (%d failure(s))\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;

@@ -18,7 +18,7 @@ twice. This is one translation, tested once.
 | Files | `open()/openat()`, `read()/write()`, `pread()/pwrite()`, `close()`, `dup()/dup2()`, `fcntl()`, `stat()/fstat()/lstat()`, `*at()` family, `mkdirat()`, `unlinkat()`, `symlink()/link()`, `readdir()/getdents64` | on Win32 handles; `*at()` resolves `dirfd` through `GetFinalPathNameByHandle` |
 | Memory | `mmap()`/`munmap()`/`mprotect()`/`madvise()` | anonymous via `VirtualAlloc`, file-backed via `CreateFileMapping` + `MapViewOfFileEx` |
 | Polling | `poll()`, `select()`, `epoll_create1()/epoll_ctl()/epoll_wait()` | epoll is emulated over `poll()` |
-| Threads | `wp_thread_create/join/detach`, `wp_futex_wait/wake`, `wp_event_t`, `wp_sleep_ns` | `CreateThread` + Win32 events; no CRT-per-thread init (see below) |
+| Threads | `wp_thread_create/join/detach`, `wp_thread_interrupt_syscall`, `wp_futex_wait/wake`, `wp_event_t`, `wp_sleep_ns/ms`, `wp_uptime_ms` | `CreateThread` + one auto-reset event per futex waiter; no CRT-per-thread init (see below) |
 | Misc | `getrandom()`, `memfd_create()`, `pipe()/pipe2()`, `clock_gettime`, `fsync`, `mkdtemp()/mkstemp()` | |
 
 ## What it does not do
@@ -35,10 +35,17 @@ rather than emulated badly:
   for "write only if it fits without blocking".
 - **`MAP_SHARED` with `PROT_WRITE`** on a file returns `ENODEV`: every process
   has its own view, so sharing would be a lie.
-- **`createthread` does not initialise the CRT's per-thread state.** If your
-  thread body uses CRT functions that depend on it (locale, `errno` per thread,
-  `strtok`), wrap the body in `_beginthreadex` yourself or call the CRT's
-  per-thread initialiser. This layer deliberately calls `CreateThread`.
+- **A `wp_thread_create` body runs on `CreateThread`, not `_beginthreadex`.**
+  Win32 does not register the thread with the CRT, so CRT per-thread state
+  (locale, the per-thread `errno`, `strtok`) starts uninitialised on it. Wrap
+  such work in `_beginthreadex` yourself if you need it; the layer does not
+  impose the CRT call overhead on every thread.
+- **`wp_thread_interrupt_syscall` only cancels blocking Win32 I/O** in the
+  target thread (`CancelSynchronousIo`, Vista+). A thread parked in a futex or
+  running a compute loop is not interrupted - use a flag it polls.
+- **Precision of `wp_sleep_ns`** is sub-millisecond only where a high-resolution
+  waitable timer exists (Win10 1803+); otherwise it rounds up to 1 ms.
+  `wp_uptime_ms` is `GetTickCount64()` and resolves to ~15.6 ms.
 
 ## Building
 
