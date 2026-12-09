@@ -26,6 +26,9 @@ __pycache__/
 !/include
 !/src
 !/tools
+# winposix/ is a standalone project (own Makefile) that RVVM links against;
+# its build/ output is ignored by winposix/.gitignore, not by this file.
+!/winposix
 # Third-party sources live outside src/ so the host build's recursive wildcard
 # over SRCDIR cannot reach them (see project.mk, TINYSSH_DIR).
 !/third_party

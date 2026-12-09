@@ -1,0 +1,98 @@
+# winposix
+
+A small POSIX-shaped layer on top of Win32, for C cores that are written once
+and should also run on Windows. No MSYS2 runtime, no Cygwin, no pthread, no
+third-party libraries: the MinGW-w64 toolchain and `ws2_32` are the whole
+dependency list.
+
+The layer exists because Windows has no `sys/socket.h`, no `poll()`, no
+`*at()` file family, and no futex - and every program that needs an event loop,
+a server socket, or a worker thread ends up writing the same translation
+twice. This is one translation, tested once.
+
+## What it provides
+
+| Area | Provides | Notes |
+|---|---|---|
+| Sockets | `socket()`, `socketpair()`, `bind()`, `listen()`, `accept()`, `connect()`, `send/recv`, `sendto/recvfrom`, `setsockopt`, `shutdown`, `poll`-style readiness | WinSock 2 underneath; sockets get ordinary CRT fd numbers so one fd table holds files and sockets together |
+| Files | `open()/openat()`, `read()/write()`, `pread()/pwrite()`, `close()`, `dup()/dup2()`, `fcntl()`, `stat()/fstat()/lstat()`, `*at()` family, `mkdirat()`, `unlinkat()`, `symlink()/link()`, `readdir()/getdents64` | on Win32 handles; `*at()` resolves `dirfd` through `GetFinalPathNameByHandle` |
+| Memory | `mmap()`/`munmap()`/`mprotect()`/`madvise()` | anonymous via `VirtualAlloc`, file-backed via `CreateFileMapping` + `MapViewOfFileEx` |
+| Polling | `poll()`, `select()`, `epoll_create1()/epoll_ctl()/epoll_wait()` | epoll is emulated over `poll()` |
+| Threads | `wp_thread_create/join/detach`, `wp_futex_wait/wake`, `wp_event_t`, `wp_sleep_ns` | `CreateThread` + Win32 events; no CRT-per-thread init (see below) |
+| Misc | `getrandom()`, `memfd_create()`, `pipe()/pipe2()`, `clock_gettime`, `fsync` | |
+
+## What it does not do
+
+These are Windows limits, surfaced as an error or a documented approximation
+rather than emulated badly:
+
+- **`fork()` does not exist.** No process model is emulated. A host that needs
+  subprocesses should use `CreateProcess` itself.
+- **POSIX signal delivery.** `kill()`/`sigaction()` are stubs. A caller that
+  needs cancellation must use a flag the target thread polls.
+- **`SCM_RIGHTS`** returns `EINVAL`: WinSock cannot pass handles over a socket.
+- **Non-blocking write to a full pipe** still blocks - Windows has no primitive
+  for "write only if it fits without blocking".
+- **`MAP_SHARED` with `PROT_WRITE`** on a file returns `ENODEV`: every process
+  has its own view, so sharing would be a lie.
+- **`createthread` does not initialise the CRT's per-thread state.** If your
+  thread body uses CRT functions that depend on it (locale, `errno` per thread,
+  `strtok`), wrap the body in `_beginthreadex` yourself or call the CRT's
+  per-thread initialiser. This layer deliberately calls `CreateThread`.
+
+## Building
+
+```sh
+mingw32-make          # libwinposix.a + selftest
+mingw32-make test     # build and run the selftest
+mingw32-make clean
+```
+
+## Using it from another project
+
+```sh
+cc -I/path/to/winposix/include -I/path/to/winposix \
+   my_core.c /path/to/winposix/*.c -lws2_32
+```
+
+or link the prebuilt `libwinposix.a` and add `-lws2_32`.
+
+Include order matters only in one respect: put `winposix/include` **ahead** of
+the toolchain's own include path if you want `<sys/socket.h>` and `<poll.h>` to
+resolve to this layer's spellings.
+
+### Feature switches
+
+All default to "behave like a plain MinGW program":
+
+| Switch | Default | Effect |
+|---|---|---|
+| `WP_REDIRECT_STAT` | 0 | `#define`s `stat`/`fstat`/`lstat` to the layer's POSIX-shaped versions (`struct stat` gains `st_blksize`/`st_blocks`). Based on RVVM's needs, not on general use. |
+| `WP_SOCKET_MACROS` | 1 | Redirects `socket()`, `bind()`, ... to `wp_socket_*`. Function-like macros, so a struct member of the same name still compiles. |
+| `WP_GUEST_UAPI` | 0 | Uses Linux UAPI constant values (AF_INET6=10, SO_REUSEADDR=2, POLLIN=1). Only an emulator forwarding guest syscalls untouched needs this. |
+| `WP_NO_LOG` | – | Compile out `WP_TRACE`/`WP_WARN`. |
+| `WP_LOG_IMPL` | `wp_log_stderr` | Replace the logging sink: define `void f(const char* level, const char* fmt, va_list ap)`. |
+
+## Logging
+
+`WP_TRACE` is per-event (socket open/close, peer, byte counts) and can be
+noisy. `WP_WARN` is for things a caller may need to act on. Both write to
+stderr unless you replace `WP_LOG_IMPL`:
+
+```c
+static void my_log(const char* level, const char* fmt, va_list ap)
+{
+    if (strcmp(level, "trace") && verbose) return;
+    /* ... */
+}
+
+#define WP_LOG_IMPL my_log
+#include <winposix.h>
+```
+
+## History
+
+Extracted from RVVM's userland emulator, where this layer was built to let a
+Linux guest's syscalls run against Win32. The emulator-specific parts
+(guest-numbered constants, anchor generations, per-run descriptor tables) stay
+in RVVM; what is here is the part that is useful to any program.

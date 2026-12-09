@@ -1,0 +1,5 @@
+# winposix build output (see Makefile)
+build/
+*.o
+*.a
+*.exe
