@@ -540,6 +540,10 @@ def main():
                           "w", encoding="ascii") as f:
                     f.write("hello")
             check_volume_browser(token, args.daemon_port, ref1, dname, fails)
+            code, _ = api(token, "DELETE", "/api/volumes/%s?yes=1" % dname,
+                          port=args.daemon_port)
+            fails += check(code == 409,
+                           "volume rm refuses an attached volume (got %s)" % code)
             mark("guest checks", t0)
             api(token, "POST", "/api/instances/%s/stop" % ref1, {},
                 port=args.daemon_port)
@@ -584,6 +588,52 @@ def main():
                        set(dry.get("volumes") or []) == kept_names,
                        "prune (dry run) lists the kept volumes (%s)"
                        % (sorted(dry.get("volumes") or []),))
+
+        # A row deleted earlier leaves its directory behind; `us volume rm` is
+        # the targeted handle, and it must not claim success while a lock holds.
+        orphan = "orphan-" + os.urandom(4).hex()
+        odir = os.path.join(data_root, "volumes", orphan)
+        os.makedirs(odir)
+        with open(os.path.join(odir, "held.log"), "w", encoding="ascii") as f:
+            f.write("held")
+        with open(os.path.join(odir, "free.txt"), "w", encoding="ascii") as f:
+            f.write("free")
+        code, dryv = api(token, "DELETE", "/api/volumes/%s" % orphan,
+                         port=args.daemon_port)
+        fails += check(code == 200 and dryv.get("dry_run") and
+                       not dryv.get("removed") and os.path.isdir(odir),
+                       "volume rm without --yes is a dry run (got %s %s)"
+                       % (code, dryv))
+        cli = subprocess.run(
+            [sys.executable, os.path.join(HERE, "us.py"), "volume", "rm",
+             orphan], capture_output=True, text=True, env=env)
+        fails += check(cli.returncode == 0 and "dry run" in cli.stdout,
+                       "us volume rm dry run says so (%r)"
+                       % cli.stdout.strip())
+        held = open(os.path.join(odir, "held.log"), "rb")
+        try:
+            code, res = api(token, "DELETE", "/api/volumes/%s?yes=1" % orphan,
+                            port=args.daemon_port)
+            if os.name == "nt":
+                fails += check(code == 200 and res.get("removed") is False and
+                               "held.log" in (res.get("blocked") or []) and
+                               os.path.isdir(odir),
+                               "volume rm names the file that blocks it "
+                               "(got %s %s)" % (code, res))
+            else:
+                fails += check(code == 200 and res.get("removed") is True,
+                               "volume rm deletes an idle volume (got %s %s)"
+                               % (code, res))
+        finally:
+            held.close()
+        if os.path.isdir(odir):
+            code, res = api(token, "DELETE", "/api/volumes/%s?yes=1" % orphan,
+                            port=args.daemon_port)
+        fails += check(code == 200 and res.get("removed") is True and
+                       not os.path.exists(odir),
+                       "volume rm removes the volume once it is free "
+                       "(got %s %s)" % (code, res))
+
         code, _ = api(token, "POST", "/api/prune", {"yes": True},
                       port=args.daemon_port)
         left = [n for n in kept_names

@@ -15,6 +15,7 @@ never touches the database, never spawns a core itself. Standard library only.
     us cat <name|uuid> [PATH]       print a file from /persist (default run.sh)
     us exec <name|uuid> <command...>
     us volumes
+    us volume rm <name> [--yes]     delete one idle durable volume
     us prune [--yes]
     us health
     us doctor                      只读体检：连接、token、release、数据根、实例状态
@@ -283,11 +284,29 @@ def cmd_rm(rest):
     _, data = call("DELETE", ref_path(a.ref) +
                    ("?purge=1" if a.purge else ""))
     kept = data.get("data")
-    print("removed: %s (uuid %s%s)" % (
-        data.get("name") or a.ref, data.get("uuid") or "?",
-        ", data purged" if a.purge else
-        (", data kept: %s; `us rm %s --purge` deletes it" % (kept, a.ref)
-         if kept else "")))
+    purged = bool(data.get("purged"))
+    print("removed: %s (uuid %s)" % (data.get("name") or a.ref,
+                                     data.get("uuid") or "?"))
+    if purged:
+        print("data purged")
+        return
+    if kept is None:
+        return  # the instance never had a durable directory
+    if not a.purge:
+        if kept:
+            print("data kept: %s" % kept)
+            print("  `us volume rm %s --yes` deletes it" % kept)
+        return
+    # A purge that lost to a lock must not look like one that worked.
+    blocked = data.get("blocked") or []
+    print("data NOT purged: %s is still in use%s"
+          % (kept or "the volume",
+             (" (" + ", ".join(blocked[:6]) + ")" if blocked else "")))
+    if len(blocked) > 6:
+        print("  and %d more blocked path(s)" % (len(blocked) - 6))
+    print("  stop what holds them, then: us volume rm %s --yes"
+          % (kept or "NAME"))
+    sys.exit(1)
 
 
 def cmd_volumes(_):
@@ -350,12 +369,51 @@ def cmd_prune(rest):
         print("run     %s" % name)
     for name in vols:
         print("volume  %s" % name)
-    if a.yes:
-        print("pruned: %d rootfs, %d run, %d volume(s)"
-              % (len(roots), len(runs), len(vols)))
-    else:
+    if not a.yes:
         print("dry run; nothing was deleted. `us prune --yes` removes the"
               " volumes above, which are guest data.")
+        return
+    failed = data.get("failed") or []
+    print("pruned: %d rootfs, %d run, %d volume(s)"
+          % (len(roots), len(runs), len(vols) - len(
+              [f for f in failed if f.get("kind") == "volume"])))
+    if failed:
+        print("NOT removed (still in use):")
+        for item in failed:
+            blocked = item.get("blocked") or []
+            print("  %-6s %s%s" % (item.get("kind"), item.get("name"),
+                                   (" (" + ", ".join(blocked[:6]) + ")")
+                                   if blocked else ""))
+        print("  stop what holds them, then run `us prune --yes` again")
+        sys.exit(1)
+
+
+def cmd_volume(rest):
+    p = argparse.ArgumentParser(prog="us volume", add_help=False)
+    p.add_argument("action", choices=["rm"])
+    p.add_argument("name", help="volume name as shown by `us volumes`")
+    p.add_argument("--yes", action="store_true",
+                   help="actually delete it (default is a dry run)")
+    a = p.parse_args(rest)
+    path = "/api/volumes/" + urllib.parse.quote(a.name, safe="") + \
+        ("?yes=1" if a.yes else "")
+    _, data = call("DELETE", path)
+    size = data.get("bytes") or 0
+    if data.get("dry_run"):
+        print("volume %s: %d bytes" % (a.name, size))
+        print("dry run; nothing was deleted. `us volume rm %s --yes` deletes"
+              " it, and it is guest data." % a.name)
+        return
+    if data.get("removed"):
+        print("removed volume: %s (%d bytes freed)" % (a.name, size))
+        return
+    blocked = data.get("blocked") or []
+    print("volume NOT removed: %s is still in use%s"
+          % (a.name, (" (" + ", ".join(blocked[:6]) + ")") if blocked else ""))
+    if len(blocked) > 6:
+        print("  and %d more blocked path(s)" % (len(blocked) - 6))
+    print("  stop what holds them, then run it again")
+    sys.exit(1)
 
 
 def cmd_health(_):
@@ -444,6 +502,7 @@ COMMANDS = {
     "cat": cmd_cat,
     "exec": cmd_exec,
     "volumes": cmd_volumes,
+    "volume": cmd_volume,
     "prune": cmd_prune,
     "health": cmd_health,
     "doctor": cmd_doctor,

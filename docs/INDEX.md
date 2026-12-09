@@ -24,6 +24,7 @@
 | `task-guest-persist.md` | 执行 | guest 持久目录 `/persist`（`rvvm_ash --data-dir`）+ supervisor 数据卷（`<label>-<uuid>`、单写者锁、`rm` 保留 / `--purge` 删除、`us volumes`）：改动清单、手测与 selftest 记录、踩坑 |
 | `task-guest-syspkgs.md` | 执行 | 系统层铺 Alpine 发行版包（`pack_system.py --pkgs` 按 APKINDEX 解依赖 + 缓存）：sqlite 端到端验证；curl/python3 分别被 `eventfd2` 未实现与 python3 `a_crash` 挡住（见 issues） |
 | `fix-fcntl-record-locks.md` | 修复史 | SQLite unix VFS 的 `F_GETLK/F_SETLK/F_SETLKW`：emulator 锁表、fork/close/byte-range、`RVVM_TRACE=fd` 与 direct `rvvm_user` 探针 |
+| `fix-userland-purge-silent-failure.md` | 修复史 | `us rm --purge` 遇到被占用文件时 `ignore_errors` 吞错却报 `data=purged`；改为如实返回 `purged/blocked`、prune 报 `failed`，并新增定向删除残留卷的 `us volume rm` |
 | `test-timing.md` | 测试 | 关键测试的实测耗时（supervisor selftest 33.5s；fs/hostfs selftest PASS） |
 | `arch-virtpass.md` | 现状 | 宿主侧：VirtPass 抽象层与 ABI 跟随规则、代码位置、bundle `--app` 启动面、console attach、vpsessiond 日志、日志 sink + ring。最后核对 2026-11-17（源自原根目录 `DEV.md`） |
 | `hist-lessons.md` | 教训 | 大 C 单文件改动、Windows 构建/运行、合成 VFS、外部工具的数据质量反噬、调试方法、测试纪律、设计推演、内存泄漏排查方法（源自原根目录 `dev_debug_notes.md`） |

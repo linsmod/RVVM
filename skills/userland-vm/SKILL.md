@@ -46,6 +46,7 @@ python tools/supervisor/us.py logs  probe -n 40        # 该实例的 core 日�
 python tools/supervisor/us.py restart probe            # 重启 stopped/crashed 实例，复用原卷
 python tools/supervisor/us.py stop  probe              # 停止（保留 rootfs 与记录）
 python tools/supervisor/us.py rm    probe              # 删除（rootfs/sidecar/run 清，数据卷保留）
+python tools/supervisor/us.py volume rm <卷名> --yes   # 定向删除一个无实例记录的残留卷
 ```
 
 - 名字格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；它同时是 guest 的
@@ -55,6 +56,10 @@ python tools/supervisor/us.py rm    probe              # 删除（rootfs/sidecar
 - 同名实例只能有一个：要一台全新的机器，先 `us rm` 或换个名字。
 - 数据卷默认保留：`us rm --purge` 连它一起删；`us prune --yes` 批量清理不再被引用的卷
   （不带 `--yes` 只列出来）。
+- `--purge` 只看实际结果：卷里有文件被别的进程占着（tail 日志、扫描器）时，
+  `us rm --purge` **退出码 1**、列出被占用项、卷保留；按提示停掉占用者后
+  `us volume rm <卷名> --yes` 定向删除。`us prune --yes` 删不掉的项同样会列出并退出 1。
+  不要相信旧版本的“data purged”——那只说明请求带了 flag。
 
 API 等价入口（要别的语言/脚本时）：`GET /api/health`、`/api/instances`、
 `POST /api/instances`、`POST /api/instances/<name|uuid>/exec`。

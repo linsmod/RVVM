@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DAEMON_VERSION = "0.2.0"
+DAEMON_VERSION = "0.2.1"
 STARTING_GRACE_S = 25      # ceiling for a start, not the typical time: a core
                            # registers in ~2 s and its ssh answers right after
 READY_FALLBACK_S = 8       # by then a TCP connect may stand in for the marker
@@ -156,6 +156,34 @@ def dir_size(path):
             except OSError:
                 pass
     return total
+
+
+def remove_tree(path):
+    """Delete a tree, returning the names a lock kept.
+
+    `shutil.rmtree(..., ignore_errors=True)` turns one held file (a log a user
+    tails, a scanner) into a silent no-op, which is how `us rm --purge` came to
+    report success while the volume was still on disk. Collect the failed
+    entries instead, relative to the tree, so the caller can say what to stop."""
+    failures = []
+
+    def on_error(_func, name, _exc):
+        try:
+            rel = os.path.relpath(name, path)
+        except (TypeError, ValueError):
+            rel = os.path.basename(name)
+        if rel == ".":
+            return  # the tree itself: the caller checks whether it survived
+        if rel not in failures:
+            failures.append(rel)
+
+    try:
+        shutil.rmtree(path, onerror=on_error)
+    except OSError as e:
+        rel = os.path.basename(path) or str(e)
+        if rel not in failures:
+            failures.append(rel)
+    return failures
 
 
 BUNDLE_NEEDS = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
@@ -967,6 +995,50 @@ class Supervisor:
                         "locked": os.path.isfile(full + ".lock")})
         return out
 
+    def remove_volume(self, name, yes=False):
+        """Delete one durable directory that no instance record owns.
+
+        `rm --purge` can only reach a volume while its instance row exists. A
+        row deleted earlier (or by another release tree's daemon) leaves the
+        directory behind with no handle to it, and `prune` is all-or-nothing;
+        this is the targeted handle. Guest data is what disappears, so the dry
+        run is the default and an attached volume is refused, not guessed at."""
+        if not isinstance(name, str) or not name or name in (".", "..") or \
+                name != name.strip() or os.path.basename(name) != name:
+            raise ApiError(400, "bad volume name")
+        full = os.path.join(self.volumes_dir, name)
+        if os.path.realpath(os.path.dirname(full)) != \
+                os.path.realpath(self.volumes_dir):
+            raise ApiError(400, "bad volume name")
+        if not os.path.isdir(full):
+            raise ApiError(404, "no volume named %r" % name)
+        for row in self.db.instances():
+            if row["data"] and os.path.basename(row["data"]) == name:
+                raise ApiError(409, "volume %r belongs to the instance on port "
+                                    "%d; us rm <name> removes both"
+                               % (name, row["port"]))
+        holder = 0
+        try:
+            with open(full + ".lock", "r", encoding="utf-8") as f:
+                holder = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            holder = 0
+        if holder and holder != os.getpid() and pid_alive(holder):
+            raise ApiError(409, "volume %r is held by daemon pid %d"
+                           % (name, holder))
+        size = dir_size(full)
+        if not yes:
+            return {"name": name, "bytes": size, "removed": False,
+                    "dry_run": True}
+        blocked = remove_tree(full)
+        self.release_data_dir(full)
+        removed = not os.path.exists(full)
+        self.db.event(None, "volume-rm", "name=%s removed=%s%s"
+                      % (name, removed,
+                         "" if removed else " blocked=%d" % len(blocked)))
+        return {"name": name, "bytes": size, "removed": removed,
+                "dry_run": False, "blocked": blocked}
+
     # -- names and files ----------------------------------------------------
 
     def rename(self, port, name):
@@ -1129,21 +1201,30 @@ class Supervisor:
                   "removed": False}
         if not yes:
             return result
-        for _name, full in stale_roots:
-            shutil.rmtree(full, ignore_errors=True)
+        failed = []
+        for name, full in stale_roots:
+            blocked = remove_tree(full)
             for suffix in (".modes", ".lock"):
                 try:
                     os.remove(full + suffix)
                 except OSError:
                     pass
+            if os.path.exists(full):
+                failed.append({"kind": "rootfs", "name": name,
+                               "blocked": blocked})
         for _name, full in stale_runs:
-            shutil.rmtree(full, ignore_errors=True)
-        for _name, full in stale_volumes:
-            shutil.rmtree(full, ignore_errors=True)
+            remove_tree(full)
+        for name, full in stale_volumes:
+            blocked = remove_tree(full)
             self.release_data_dir(full)
+            if os.path.exists(full):
+                failed.append({"kind": "volume", "name": name,
+                               "blocked": blocked})
         result["removed"] = True
-        self.db.event(None, "prune", "roots=%d runs=%d volumes=%d"
-                      % (len(stale_roots), len(stale_runs), len(stale_volumes)))
+        result["failed"] = failed
+        self.db.event(None, "prune", "roots=%d runs=%d volumes=%d failed=%d"
+                      % (len(stale_roots), len(stale_runs),
+                         len(stale_volumes), len(failed)))
         return result
 
     # -- lifecycle ---------------------------------------------------------
@@ -1741,6 +1822,8 @@ def make_handler(sup, token):
                     sup.stop(port)
                     row = sup.db.instance(port)
                     kept = None
+                    blocked = []
+                    purged = False
                     if row and row["rootfs"]:
                         # The rootfs, plus the sidecars that live beside it:
                         # <rootfs>.modes and <rootfs>.lock (host state, not
@@ -1757,18 +1840,29 @@ def make_handler(sup, token):
                         # took it away would be unrecoverable. --purge says it
                         # out loud.
                         if purge:
-                            shutil.rmtree(row["data"], ignore_errors=True)
+                            blocked = remove_tree(row["data"])
                             sup.release_data_dir(row["data"])
-                        else:
+                            purged = not os.path.exists(row["data"])
+                        if not purged:
                             kept = os.path.basename(row["data"])
                     shutil.rmtree(sup.run_dir(port), ignore_errors=True)
                     sup.db.delete(port)
-                    sup.db.event(port, "deleted",
-                                 "data=%s" % ("purged" if purge else (kept or "-")))
+                    sup.db.event(
+                        port, "deleted",
+                        "data=purged" if purged else
+                        ("data=purge-failed name=%s blocked=%d"
+                         % (kept, len(blocked)) if purge else
+                         "data=kept: %s" % (kept or "-")))
                     return self._send(200, {"port": port, "deleted": True,
                                             "name": row["label"],
                                             "uuid": row["uuid"],
-                                            "data": kept, "purged": purge})
+                                            "data": kept, "purged": purged,
+                                            "blocked": blocked})
+                if parts[:2] == ["api", "volumes"] and len(parts) == 3:
+                    yes = qs.get("yes", ["0"])[0].lower() not in (
+                        "0", "", "no", "false")
+                    return self._send(200, sup.remove_volume(
+                        urllib.parse.unquote(parts[2]), yes))
                 return self._send(404, error_payload(
                 404, "not found", hint="用 us list 查看可用的 name/uuid"))
             except (ValueError, IndexError):
