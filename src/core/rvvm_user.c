@@ -146,7 +146,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <windows.h> // GetFileType(), for "is this a disk file?"
 
 
-/* win_socket.c owns the WinSock-backed descriptors (see win_socket.h). The
+/* winposix_socket.c owns the WinSock-backed descriptors (see
+ * winposix_socket.h). The
  * userland asks it whether one of its CRT anchors is a socket, because such an
  * anchor is a "NUL" device underneath and fstat() would report a character
  * device for it (see the newfstat case). */
@@ -7358,14 +7359,14 @@ static void user_fault_hex(char** p, uint64_t val)
  * PE's load base is randomised, so the address is reported next to its RVA,
  * which is what a symbolizer can be handed.
  *
- * Linux carries the instruction pointer in the signal context; MinGW has no such
- * context, so the project's signal shim passes its Vectored Exception Handler's
- * EXCEPTION_POINTERS in the same argument (see shim_fault_host_pc). */
+ * Linux carries the instruction pointer in the signal context; Win32 has no
+ * such context, so winposix's signal layer passes its Vectored Exception
+ * Handler's EXCEPTION_POINTERS in the same argument (see wp_fault_host_pc). */
 static void* fault_host_pc(void* ucontext, unsigned long long* rva)
 {
     *rva = 0;
-#if defined(RVVM_MINGW_SIGNAL_H)
-    return shim_fault_host_pc(ucontext, rva);
+#if defined(_WIN32)
+    return wp_fault_host_pc(ucontext, rva);
 #elif defined(REG_RIP)
     ucontext_t* uc = (ucontext_t*)ucontext;
     return uc ? (void*)(uintptr_t)uc->uc_mcontext.gregs[REG_RIP] : NULL;
@@ -20006,7 +20007,7 @@ static void* rvvm_user_thread_wrap(void* arg)
                     rvvm_info("sys_rt_sigprocmask(%ld, %lx, %lx, %lx)", (long)a0, (unsigned long)a1,
                               (unsigned long)a2, (unsigned long)a3);
                     /* Never give the guest's oldset to the host sigprocmask:
-                     * this host's sigset_t is 16 bytes (include/mingw_compat/
+                     * this host's sigset_t is 16 bytes (winposix/include/
                      * signal.h) where the guest's is 8, so a sigaction() query
                      * would write eight bytes past a stack buffer. CPython's
                      * PyOS_getsig() did exactly that at startup and died in

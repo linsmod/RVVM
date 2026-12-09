@@ -37,7 +37,7 @@ The wire protocol is the session server's, not a new one:
 #include <stdlib.h>
 #include <string.h>
 
-#include "win/win_socket.h"
+#include "winposix_socket.h"
 #include "win32_cmdpost_bridge.h"
 #include "ash_core.h" /* the --serve exit codes this file returns */
 #include "utils.h" /* rvvm_set_loglevel: RVVM_VERBOSE in the core */
@@ -378,14 +378,14 @@ static bool ash_tcp_serving(int port)
     int     fd;
     bool    ok;
 
-    win_socket_init();
-    fd = win_socket_create(ASH_AF_INET, ASH_SOCK_STREAM, 0);
+    wp_socket_init();
+    fd = wp_socket_create(ASH_AF_INET, ASH_SOCK_STREAM, 0);
     if (fd < 0) {
         return false;
     }
     /* The guest ABI's sockaddr_in - family, big-endian port, 127.0.0.1 - hand
      * packed for the same reason ash_sockaddr_unix is: this file carries no
-     * socket headers, and win_socket_connect() translates from exactly this. */
+     * socket headers, and wp_socket_connect() translates from exactly this. */
     memset(sa, 0, sizeof(sa));
     sa[0] = ASH_AF_INET;
     sa[1] = 0;
@@ -395,8 +395,8 @@ static bool ash_tcp_serving(int port)
     sa[5] = 0;
     sa[6] = 0;
     sa[7] = 1;
-    ok = win_socket_connect(fd, sa, sizeof(sa)) == 0;
-    win_socket_close(fd);
+    ok = wp_socket_connect(fd, sa, sizeof(sa)) == 0;
+    wp_socket_close(fd);
     return ok;
 }
 
@@ -417,7 +417,7 @@ static bool ash_core_serving(int port)
     if (fd < 0) {
         return false;
     }
-    win_socket_close(fd);
+    wp_socket_close(fd);
     return true;
 }
 
@@ -927,15 +927,15 @@ int ash_shutdown(int port)
     ash_send_frame(fd, "Q");
     /* Drain until the core closes the socket (it is on its way out). */
     for (int i = 0; i < 200; i++) {
-        int r = win_socket_wait(fd, WIN_POLLIN, 50);
+        int r = wp_socket_wait(fd, wp_POLLIN, 50);
         if (r < 0) {
             break;
         }
-        if (r > 0 && win_socket_read(fd, buf, sizeof(buf)) <= 0) {
+        if (r > 0 && wp_socket_read(fd, buf, sizeof(buf)) <= 0) {
             break;
         }
     }
-    win_socket_close(fd);
+    wp_socket_close(fd);
     fprintf(stderr, "ash: asked the core on %d to stop\n", port);
     return 0;
 }
@@ -976,13 +976,13 @@ static int ash_connect(int port)
     if (len < 0) {
         return -1;
     }
-    win_socket_init();
-    fd = win_socket_create(ASH_AF_UNIX, ASH_SOCK_STREAM, 0);
+    wp_socket_init();
+    fd = wp_socket_create(ASH_AF_UNIX, ASH_SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
     }
-    if (win_socket_connect(fd, sa, len) < 0) {
-        win_socket_close(fd);
+    if (wp_socket_connect(fd, sa, len) < 0) {
+        wp_socket_close(fd);
         return -1;
     }
     return fd;
@@ -1091,7 +1091,7 @@ static void ash_send_frame(int fd, const char* body)
     char frame[1024];
     int  n = snprintf(frame, sizeof(frame), ASH_FRAME_HEAD "%s%c", body, ASH_FRAME_END);
     if (n > 0) {
-        win_socket_write(fd, frame, (size_t)n);
+        wp_socket_write(fd, frame, (size_t)n);
     }
 }
 
@@ -1135,10 +1135,10 @@ static DWORD WINAPI ash_stdin_thread(LPVOID param)
              * what the session's line discipline gets - the same thing the
              * direct host's stdin pump does. The session ends when its shell
              * does (an `exit`, or the shell acting on this EOF at a prompt). */
-            win_socket_write(fd, "\x04", 1);
+            wp_socket_write(fd, "\x04", 1);
             return 0;
         }
-        if (win_socket_write(fd, buf, (size_t)got) <= 0) {
+        if (wp_socket_write(fd, buf, (size_t)got) <= 0) {
             return 0;
         }
     }
@@ -1192,7 +1192,7 @@ int ash_client(int port, const char* one_cmd, bool autostart)
     }
 
     for (;;) {
-        int r = win_socket_wait(fd, WIN_POLLIN, 250);
+        int r = wp_socket_wait(fd, wp_POLLIN, 250);
         if (r < 0) {
             break;
         }
@@ -1200,7 +1200,7 @@ int ash_client(int port, const char* one_cmd, bool autostart)
             ash_send_size(fd, false);
             continue;
         }
-        long n = win_socket_read(fd, buf, sizeof(buf));
+        long n = wp_socket_read(fd, buf, sizeof(buf));
         if (n <= 0) {
             break;   /* the session ended: the core closed our socket */
         }
@@ -1211,6 +1211,6 @@ int ash_client(int port, const char* one_cmd, bool autostart)
     }
 
     ash_console_restore();
-    win_socket_close(fd);
+    wp_socket_close(fd);
     return 0;
 }

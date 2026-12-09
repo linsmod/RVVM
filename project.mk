@@ -27,7 +27,7 @@ USE_X11 ?= 1
 endif
 ifneq (,$(filter windows,$(OS)))
 USE_WIN32_GUI    ?= 1
-# POSIX-on-Win32 compatibility layer: include/mingw_compat headers + src/win/posix_shim.c
+# POSIX-on-Win32 compatibility layer: winposix/ (standalone net+fs+thread)
 USE_WIN32_COMPAT ?= 1
 endif
 ifneq (,$(filter haiku,$(OS)))
@@ -147,9 +147,12 @@ override SRC_USE_RV64      := $(SRCDIR)/cpu/riscv64_interpreter.c
 override SRC_USE_LIBRETRO  := $(SRCDIR)/bindings/libretro/libretro.c
 override SRC_USE_VERTPASS  := $(SRCDIR)/virtpass/vp_cmdpost.c $(SRCDIR)/virtpass/vp_sensor.c $(SRCDIR)/virtpass/vp_session.c $(SRCDIR)/virtpass/vp_core.c
 override SRC_USE_JNI       := $(SRCDIR)/bindings/jni/rvvm_jni.c
-# Win32 implementations of the POSIX API declared in include/mingw_compat
-# (win_socket.c is the WinSock 2 backend behind the BSD socket shim)
-override SRC_USE_WIN32_COMPAT := $(SRCDIR)/win/posix_shim.c $(SRCDIR)/win/win_socket.c
+# The POSIX-on-Win32 layer lives in winposix/, built by its own Makefile as a
+# standalone library. It is compiled into the tree here as plain sources
+# (INCDIR/../winposix), not linked as a .a, so that the object files follow the
+# usual BUILDDIR layout and LTO sees through it. RVVM side only keeps the thin
+# win_socket_* name forwarders in src/win/compat_aliases.c.
+override SRC_USE_WIN32_COMPAT := $(SRCDIR)/win/compat_aliases.c
 
 # Useflag dependencies
 override RVJIT_SUPPORTS_ARCH := $(if $(filter i386 x86_64 arm% riscv% loongarch64,$(ARCH)),1)
@@ -177,15 +180,14 @@ override LIBS_USE_WAYLAND := wayland-client xkbcommon
 
 override CPPFLAGS := $(CPPFLAGS) -I$(SRCDIR)/util
 
-# MinGW POSIX compatibility layer: include/mingw_compat provides the POSIX
-# headers (sys/uio.h, pipe2/pread/pwrite, ...), src/win/posix_shim.c provides
-# the Win32 implementations. These headers shadow the real system headers
-# (some via #include_next, some by redefining types like struct iovec), so
-# they must only be on the include path when the compat layer is enabled
-# (USE_WIN32_COMPAT, on by default for windows targets) - on POSIX hosts the
-# native headers must win.
+# winposix/ is the only POSIX-on-Win32 header set: guest programs and this
+# project see the same wp_* layer, selected with the same feature switches.
+# WP_GUEST_UAPI keeps the Linux numbering rvvm_user.c forwards untouched;
+# WP_REDIRECT_STAT gives stat/fstat/lstat the fields the stat converter needs.
+# Only enabled when USE_WIN32_COMPAT is on (default for windows targets).
 ifneq (,$(call var_use,USE_WIN32_COMPAT))
-override CPPFLAGS := $(CPPFLAGS) -I$(INCDIR)/mingw_compat
+override CPPFLAGS := $(CPPFLAGS) -I$(INCDIR)/../winposix/include -I$(INCDIR)/../winposix \
+                     -DWP_GUEST_UAPI=1 -DWP_REDIRECT_STAT=1
 endif
 
 #
@@ -405,6 +407,18 @@ endif
 endif
 
 override lib_src_rvvm          := $(filter-out $(bin_src_rvvm) $(bin_src_rvvm_user) $(bin_src_rvvm_winhost) $(lib_src_rvvm_libretro) $(lib_src_virtpass_guest) $(lib_src_virtpass_nonhost),$(call recursive_match,$(SRCDIR),*.c *.cpp *.cc *.cxx))
+
+# winposix/ lives outside SRCDIR, so the recursive source scan above cannot see
+# it. Append its implementation files explicitly when the compat layer is on.
+ifneq (,$(call var_use,USE_WIN32_COMPAT))
+override lib_src_rvvm := $(lib_src_rvvm) \
+    $(INCDIR)/../winposix/winposix_util.c \
+    $(INCDIR)/../winposix/winposix_socket.c \
+    $(INCDIR)/../winposix/winposix_fs.c \
+    $(INCDIR)/../winposix/winposix_thread.c \
+    $(INCDIR)/../winposix/winposix_misc.c \
+    $(INCDIR)/../winposix/winposix_shim.c
+endif
 
 override bin_libs_rvvm := rvvm
 override lib_libs_rvvm := $(if $(call var_use,USE_LIBS_PROBE),,$(LIBS_USE_SDL) $(LIBS_USE_X11) $(LIBS_USE_WAYLAND))

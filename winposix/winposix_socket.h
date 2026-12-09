@@ -20,6 +20,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #define WINPOSIX_SOCKET_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,8 @@ uint64_t wp_socket_anchor_gen(int fd);
  * close()/dup() can be dispatched on). Used for sockets and epoll instances. */
 int  wp_socket_alloc_anchor(void);
 void wp_socket_free_anchor(int fd);
+void wp_socket_anchor_ref(int fd);
+void wp_socket_anchor_unref(int fd);
 /* The far end of this anchor's socket as "host:port", "?" if it has none.
  * Traces call this: a socket pointer is not an identity (the address is reused
  * the moment the socket is freed), but the peer is, and it survives a fork. */

@@ -144,6 +144,6 @@ int sigprocmask(int how, const sigset_t* set, sigset_t* old);
  * This exists because a fault block that reports only the *guest* PC and the
  * guest registers says what the guest was doing and nothing about the emulator
  * line that was servicing it - which is where the fault was, every time. */
-void* shim_fault_host_pc(void* ucontext, unsigned long long* rva);
+void* wp_fault_host_pc(void* ucontext, unsigned long long* rva);
 
 #endif /* WINPOSIX_SIGNAL_H */

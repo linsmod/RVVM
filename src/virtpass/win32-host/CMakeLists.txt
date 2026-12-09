@@ -2,9 +2,8 @@
 #
 # Builds the host bridge (window/input/lifecycle), vp_cmdpost (single copy
 # in src/virtpass) and the full RVVM core for real guest execution. The POSIX
-# layer is shimmed via include/mingw_compat/ headers + src/win/posix_shim.c
-# (plus src/win/win_socket.c for WinSock-backed sockets); semantic gaps like
-# eventfd/futex/fork remain - see README "Known gaps".
+# layer is winposix/ (net+fs+thread on Win32); RVVM only adds win_socket_*
+# name forwarders. Semantic gaps like fork remain - see README "Known gaps".
 
 cmake_minimum_required(VERSION 3.15)
 project(rvvm_winhost C)
@@ -21,9 +20,14 @@ add_executable(rvvm_winhost
     ${RVVM_ROOT}/src/virtpass/vp_cmdpost.c
     ${RVVM_ROOT}/src/virtpass/vp_session.c
     ${RVVM_ROOT}/src/virtpass/vp_core.c
-    # POSIX shim implementations for MinGW (see include/mingw_compat/)
-    ${RVVM_ROOT}/src/win/posix_shim.c
-    ${RVVM_ROOT}/src/win/win_socket.c
+    # POSIX-on-Win32 layer + RVVM's win_socket_* name forwarders
+    ${RVVM_ROOT}/winposix/winposix_util.c
+    ${RVVM_ROOT}/winposix/winposix_socket.c
+    ${RVVM_ROOT}/winposix/winposix_fs.c
+    ${RVVM_ROOT}/winposix/winposix_thread.c
+    ${RVVM_ROOT}/winposix/winposix_misc.c
+    ${RVVM_ROOT}/winposix/winposix_shim.c
+    ${RVVM_ROOT}/src/win/compat_aliases.c
     # Core
     ${RVVM_ROOT}/src/core/rvvm.c
     ${RVVM_ROOT}/src/core/rvvm_user.c
@@ -81,12 +85,17 @@ target_include_directories(rvvm_winhost PRIVATE
     ${RVVM_ROOT}/src/cpu
     ${RVVM_ROOT}/src/util
     ${RVVM_ROOT}/include
-    # POSIX/Linux header shims so rvvm_user.c can compile under MinGW
-    ${RVVM_ROOT}/include/mingw_compat
+    ${RVVM_ROOT}/winposix/include
+    ${RVVM_ROOT}/winposix
 )
 
-# MinGW: make %lld/%llu in printf reliable across CRT flavors
-target_compile_definitions(rvvm_winhost PRIVATE __USE_MINGW_ANSI_STDIO=1)
+# Linux-numbered constants and stat fields for rvvm_user.c
+target_compile_definitions(rvvm_winhost PRIVATE
+    WP_GUEST_UAPI=1
+    WP_REDIRECT_STAT=1
+    # MinGW: make %lld/%llu in printf reliable across CRT flavors
+    __USE_MINGW_ANSI_STDIO=1
+)
 
 # ---- libvterm (headless terminal parser, built from source) ----
 # Compiled directly by CMake (no external make invocation, works under both

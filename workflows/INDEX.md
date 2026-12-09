@@ -8,6 +8,7 @@
 | `wf-debug-userland-fd.md` | guest fd 与宿主句柄不同步：EBADF、会话无输出、fork/exec 后单侧 fd 失效 | 已建立（2026-11-18，来自一次真实定位） |
 | `wf-security-hardening-batch.md` | guest/宿主边界的安全批量修复：hostfs 授权、supervisor token、per-instance run、元数据合成、构建路径 | 已建立（2026-11-19，来自 C1–C8 实战） |
 | `wf-guest-persist-run-hook.md` | 给 vpshhd 加 `/persist/run.sh` 启动钩子：ready 后 fork、不改 SSH 生命周期、脚本日志与对照手测 | 已建立（2026-12-08，来自实战） |
+| `wf-winposix-extract.md` | 维护/继续抽取 winposix，并把 RVVM 切到单一 POSIX-on-Win32 语义层 | 已建立（2026-12-09，来自 W4 实战） |
 
 ## 尚未落地的工作流
 

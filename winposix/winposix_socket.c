@@ -1,5 +1,5 @@
 /*
-win_socket.c - WinSock backend behind the mingw_compat BSD socket shim
+winposix_socket.c - WinSock backend behind winposix's BSD socket shim
 Copyright (C) 2024  RVVM contributors
 
 This program is free software: you can redistribute it and/or modify
@@ -77,9 +77,9 @@ struct wsock_sockaddr_un {
 /* ------------------------------------------------------------------------ */
 /* Guest (Linux UAPI) numbering                                              */
 /*                                                                           */
-/* These mirror include/mingw_compat/sys/socket.h and the riscv64 UAPI. They  */
-/* cannot be taken from the shim headers (they redefine the very names        */
-/* <winsock2.h> just provided), so they are spelled out with the LK_ prefix.  */
+/* These are the Linux UAPI numbers winposix exposes in WP_GUEST_UAPI mode.  */
+/* They cannot come from its own header here (that header redefines names     */
+/* <winsock2.h> already owns), so they are spelled out with the LK_ prefix.   */
 /* ------------------------------------------------------------------------ */
 
 #define LK_AF_UNIX    1
@@ -714,8 +714,8 @@ static void addr_from_win(void* dst, int* len, const struct sockaddr_storage* sr
 /* Data path helpers                                                         */
 /* ------------------------------------------------------------------------ */
 
-/* Layout of the POSIX iovec the shim hands over (win_socket.c does not include
- * the shim headers, so it must match include/mingw_compat/sys/uio.h) */
+/* Layout of the POSIX iovec winposix hands over; this file does not include
+ * the POSIX headers, so it must match winposix/include/sys/uio.h */
 struct wsock_iov {
     void*  base;
     size_t len;
@@ -797,6 +797,7 @@ int wp_socket_pair(int domain, int type, int protocol, int sv[2])
     int addrlen = sizeof(addr);
     int nonblock = (type & LK_SOCK_NONBLOCK) ? 1 : 0;
     int fd0, fd1;
+    const char* step = "init";
 
     (void)protocol;
     if (!sv) {
@@ -820,27 +821,34 @@ int wp_socket_pair(int domain, int type, int protocol, int sv[2])
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
 
+    step = "WSASocketW(listener)";
     listener = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (listener == INVALID_SOCKET) {
         goto fail;
     }
+    step = "bind";
     if (bind(listener, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
         goto fail;
     }
+    step = "getsockname";
     if (getsockname(listener, (struct sockaddr*)&addr, &addrlen) == SOCKET_ERROR) {
         goto fail;
     }
+    step = "listen";
     if (listen(listener, 1) == SOCKET_ERROR) {
         goto fail;
     }
 
+    step = "WSASocketW(client)";
     client = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (client == INVALID_SOCKET) {
         goto fail;
     }
+    step = "connect";
     if (connect(client, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
         goto fail;
     }
+    step = "accept";
     server = accept(listener, NULL, NULL);
     if (server == INVALID_SOCKET) {
         goto fail;
@@ -862,10 +870,12 @@ int wp_socket_pair(int domain, int type, int protocol, int sv[2])
         ioctlsocket(server, FIONBIO, &nb);
     }
 
+    step = "wsock_fd_alloc(client)";
     fd0 = wsock_fd_alloc(client);
     if (fd0 < 0) {
         goto fail;
     }
+    step = "wsock_fd_alloc(server)";
     fd1 = wsock_fd_alloc(server);
     if (fd1 < 0) {
         wp_socket_close(fd0);
@@ -876,6 +886,7 @@ int wp_socket_pair(int domain, int type, int protocol, int sv[2])
     return 0;
 
 fail:
+    WP_WARN("socketpair failed at %s (WSA error %d)", step, WSAGetLastError());
     if (listener != INVALID_SOCKET) closesocket(listener);
     if (client != INVALID_SOCKET)   closesocket(client);
     if (server != INVALID_SOCKET)   closesocket(server);
