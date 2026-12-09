@@ -459,15 +459,31 @@ run `rvvm_ash --serve 2> core.log` yourself and connect from another console.
 
 ## Known gaps
 
-1. **Semantic layer is partial.** The full core builds and runs real guests,
-   but these syscalls return ENOSYS or take fallback paths in `posix_shim.c`:
-   - `eventfd`, `futex`: Linux-only paths (also `__linux__`-guarded in
-     `rvvm_user.c` itself)
-   - `fork`/`wait4`: no process model on Windows
-   - `statx`, `mremap`: no syscall case in `rvvm_user.c` for this host
-   - signals: `sigaction` semantics are approximated, no real POSIX signal
-     delivery (`tkill` returns ENOSYS, so musl `abort()` ends via
-     `exit_group(127)`)
+1. **Semantic layer is partial.** The full core builds and runs real guests.
+   What is actually missing or approximated, checked against the code:
+
+   - `eventfd`, `futex`: implemented in `rvvm_user.c`, not in the shim.
+     `eventfd` is a synthesized counter over a reserved fd range
+     (`rvvm_sys_eventfd2`, `userland_eventfd_*`), with read/write/poll/`fcntl`/
+     `dup`/close/inherit dispatch. `futex` is native on a Linux host and, on
+     non-Linux hosts, a poll loop over the guest word (`rvvm_sys_futex`) with
+     1 ms granularity: WAIT/WAIT_BITSET/WAKE/WAKE_BITSET are honoured, the
+     timeout is computed by the core, and any other op answers `EINVAL`. Latency
+     is worse than a real futex, but the semantics are no longer ENOSYS.
+   - `fork`/`wait4`: the *host* has no process model - `posix_shim.c` answers
+     `ENOSYS` for `fork()`, `ECHILD` for `wait4()` and always 0 for `kill()`.
+     The guest does have one: `rvvm_sys_clone()` builds the process/thread tree
+     inside the emulator and `wait4` is served from `userland_proc_*` records.
+   - `mremap`: works for guests. `guest_range_alloc` + `memcpy` + free, and only
+     the relocating form (`MREMAP_MAYMOVE`) is accepted - growing in place
+     answers `ENOMEM`. Nothing host-side is involved, so this is not a Windows
+     gap.
+   - `statx`: still no dispatch case on this host (the case sits in the
+     `__linux__` block of `rvvm_user.c`), so a libc gets `ENOSYS` and falls back
+     to `fstatat`. `posix_shim.c` has no `statx` either.
+   - signals: delivery is real inside the guest (`kill`/`tkill`/`tgkill` route
+     through `userland_signal_pid`/`userland_signal_tid`), but the *host*
+     `sigaction` is still only approximated.
    - non-blocking I/O: `O_NONBLOCK` is honoured for reads (a pipe is asked with
      `PeekNamedPipe`, a socket with `FIONBIO`, and the core's own pty//dev
      descriptors answer `EAGAIN` themselves), and `F_SETFL(O_APPEND)` appends by
@@ -491,12 +507,19 @@ run `rvvm_ash --serve 2> core.log` yourself and connect from another console.
    directory bit from the file handle - the CRT path helpers lag behind a just
    written file on some volumes and never report `S_IFDIR` for a directory fd.
    Symbolic and hard links work too: `symlink()`/`link()` go through
-  `CreateSymbolicLink`/`CreateHardLink` (the link type is chosen from the target
-  that exists at creation time, so a directory link can be followed as a
-  directory), `readlink()` and `lstat()` read the reparse point, `readdir()`
-  reports `DT_LNK`, and `open()`/`stat()` follow the link. Creating a symlink
-  needs the Windows privilege or Developer Mode - a failure surfaces as `EPERM`.
-  `mmap` of a file is still a read-only snapshot.
+   `CreateSymbolicLink`/`CreateHardLink` (the link type is chosen from the target
+   that exists at creation time, so a directory link can be followed as a
+   directory), `readlink()` and `lstat()` read the reparse point, `readdir()`
+   reports `DT_LNK`, and `open()`/`stat()` follow the link. Creating a symlink
+   needs the Windows privilege or Developer Mode - a failure surfaces as `EPERM`.
+   `mmap` of a file goes through `CreateFileMapping` + `MapViewOfFileEx` for the
+   *host* side. Guest mappings are a different layer: every guest process has
+   its own RAM, so `rvvm_sys_mmap()` copies file contents into guest memory and a
+   writable `MAP_SHARED` file mapping answers `ENODEV` (a silent private copy
+   would corrupt SQLite WAL - see `docs/task-mmap-shared-wal.md`); read-only
+   shared mappings are a snapshot, and `msync` is not dispatched yet. On the
+   host side, unaligned file offsets are emulated by mapping from the 64K-aligned
+   base and handing back `base + delta` (that form cannot be `MAP_FIXED`).
    A guest exercising the remaining gaps will fail; CPU-bound or file/graphics
    based guests are the reachable target.
    The Makefile build reuses the regular `USE_WIN32_GUI`/`USE_WIN32_COMPAT`
@@ -552,9 +575,10 @@ run `rvvm_ash --serve 2> core.log` yourself and connect from another console.
 
 ## Suggested next steps
 
-1. Semantic emulation category by category (eventfd/futex equivalents, real
-   signal delivery) - the main blocker for dynamic-linker guests.
-2. Add the key-event queue (gap 3), then verify `test_game_activity` input
+1. The remaining semantic gaps, in order: `statx` dispatch on this host, host
+   `sigaction` fidelity, and non-blocking writes to a full pipe. `eventfd` and
+   `futex` are done (see Known gaps 1).
+2. Sensors with real data (gap 3), then verify `test_game_activity` input
    end-to-end instead of logging.
 3. Drop the leftover `CMakeLists.txt`/`CMakePresets.json`/`mingw_toolchain.cmake`
    harness and any `build/` output now that the root Makefile owns this target.

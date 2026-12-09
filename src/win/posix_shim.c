@@ -3,9 +3,11 @@
  * in the mingw_compat/ headers. Covers the compile layer for the RVVM
  * core build: everything here either is implemented on top of
  * Win32 (mmap/memory, clocks, file *at() family, poll/select, epoll over
- * poll(), ...) or is an explicit ENOSYS stub for semantics Windows cannot
- * provide without a full emulation layer (fork/eventfd/futex - see README
- * "Known gaps"). Sockets live in win_socket.c; the CRT fd layer below
+ * poll(), ...) or is an explicit ENOSYS stub for what the host cannot
+ * answer at this layer (fork, mknodat, SysV shm - see README "Known gaps").
+ * eventfd and futex are not here: rvvm_user.c synthesizes the counter and
+ * polls the futex word itself on non-Linux hosts, so no host-side stub is
+ * reached. Sockets live in win_socket.c; the CRT fd layer below
  * dispatches to it so read()/write()/close()/dup() work on a socket fd.
  *
  * Design notes:

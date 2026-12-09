@@ -1,8 +1,10 @@
 /*
  * sys/mman.h - MinGW shim on top of Win32 VirtualAlloc/VirtualFree/VirtualProtect.
  *
- * Only anonymous-private/fixed mappings used by the guest runtime are
- * supported; file-backed maps return -1 (ENOSYS).
+ * Anonymous mappings go through VirtualAlloc (MAP_FIXED is best effort);
+ * file-backed ones through CreateFileMapping + MapViewOfFileEx, private
+ * (MAP_PRIVATE) being a copy-on-write view of the file. The implementation
+ * is in src/win/posix_shim.c.
  */
 
 #ifndef RVVM_MINGW_SYS_MMAN_H
