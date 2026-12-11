@@ -33,6 +33,7 @@
 | `fix-userland-hart-registration.md` | 修复史 | userland hart 未入 `machine->harts` → 每次 fork 漏 16 MiB RVJIT 堆：现象 / 根因 / 修法 / 验证 |
 | `fix-userland-pty-req.md` | 修复史 | guest ioctl 请求号符号扩展（TIOCGPTN 永不命中）+ pty fd 的 stat 身份不一致（ttyname 判 ENODEV）：现象 / 根因 / 修法 / 验证 |
 | `fix-userland-tty-cc.md` | 修复史 | 空闲提示符 ^C 无反应、连按两次会话卡死：TCGETS 不报 `c_cc`（busybox lineedit 靠 VINTR 认键）+ 信号 handler 的 longjmp 让 `sig_inflight` 永久占住（poll 永远 EINTR） |
+| `fix-userland-broken-pipe-and-signal-status.md` | 修复史 | 断管写报 `EINVAL` 而非 `EPIPE`；被信号杀死的进程被 wait(2) 报成“正常退出 130”，导致交互式 shell 在 ^C 后继续执行循环、CPU 持续占用 |
 | `fix-userland-sendfile-tmpfs.md` | 修复史 | `cp`/`cat` 到 `/tmp` 静默丢开头 32K：sendfile 不认 memfs fd，消耗一个 chunk 后失败、调用方从错位继续 |
 | `fix-userland-kill-family.md` | 修复史 | `kill(pid)` 只查自己的注册表 → 子进程杀不了父/祖先（`timeout` 看门狗失效）；reparent 后家族根丢失 |
 | `fix-userland-orphan-lifetime.md` | 修复史 | 孤儿进程从 `/proc` 消失且 `kill` 不可达（父 ctx 销毁时唯一记录被释放）；被杀孤儿永久 `Z`；异常 trap 只结束线程 → 父 `wait4` 永久阻塞、回溯无上限刷日志 |

@@ -10128,6 +10128,17 @@ static int userland_exit_status(int code)
     return (code & 0xFF) << 8;
 }
 
+/* A process ended by @sig must be reported as signalled, not as one that
+ * happened to exit with 128+@sig. The two have the same shell $? but not the
+ * same wait(2) word: WIFEXITED() is false here, WIFSIGNALED()/WTERMSIG() true.
+ * An interactive shell uses that difference to abandon the command list a ^C
+ * interrupted; reporting a plain exit made it continue the loop after ^C,
+ * which is why a bounded `for ...; do ... yes ...; done` kept burning CPU. */
+static int userland_signal_status(int sig)
+{
+    return sig & 0x7F;
+}
+
 /* wait(2) status word of a process stopped by @sig: WIFSTOPPED() reads 0x7F in
  * the low byte, and WSTOPSIG() the signal in the high one. */
 static int userland_stop_status(int sig)
@@ -12779,7 +12790,7 @@ static void userland_kill_process(rvvm_userland_t* ctx, rvvm_process_t* proc, in
         userland_exit_process(ctx, status, NULL);
         return;
     }
-    userland_proc_exit(proc, userland_exit_status(status));
+    userland_proc_exit(proc, userland_signal_status(sig));
     /* The threads of an in-process fork()ed child are registered in the child's
      * own address space, not the caller's - the parent's registry only shares
      * the record. Stopping them through the caller's ctx would miss the vCPU

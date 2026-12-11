@@ -784,7 +784,22 @@ int write(int fd, const void* buf, unsigned int count)
             _lseeki64(fd, 0, SEEK_END);
         }
     }
-    return _write(fd, buf, count);
+    int rc = _write(fd, buf, count);
+    if (rc == -1 && errno == EINVAL) {
+        /* The CRT reports a pipe whose read end is gone as EINVAL, but the
+         * guest is entitled to POSIX's EPIPE (`tr | head -c 16` prints
+         * "Invalid argument" otherwise). Capture the Win32 code before any
+         * other call can overwrite it, and only reinterpret the CRT error
+         * when this descriptor really is a pipe - a stale ERROR_NO_DATA
+         * must not turn an unrelated EINVAL into EPIPE. */
+        DWORD winerr = GetLastError();
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        if ((winerr == ERROR_BROKEN_PIPE || winerr == ERROR_NO_DATA) &&
+            h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_PIPE) {
+            errno = EPIPE;
+        }
+    }
+    return rc;
 }
 
 /* Guest O_TMPFILE lifecycle, defined near openat() below */

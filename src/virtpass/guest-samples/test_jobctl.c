@@ -252,8 +252,8 @@ static void test_pty_sigint(void)
 
     int st = 0;
     check(waitpid(child, &st, 0) == child, "wait4() reaps the signalled job");
-    check(WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGINT,
-          "the job died with 128+SIGINT, the shell's view of a ^C'd command");
+    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGINT,
+          "the job was signalled by SIGINT, the wait(2) shape a ^C'd command has");
 
     close(slave);
     close(master);
@@ -363,9 +363,9 @@ static void test_pty_cc(void)
     got = (poll(&pfd, 1, 1000) > 0) ? (int)read(master, echo, sizeof(echo) - 1) : -1;
     check(got > 0 && strstr(echo, "^X") != NULL,
           "the line discipline echoes the new notation");
-    check(waitpid(child, &st, 0) == child && WIFEXITED(st)
-          && WEXITSTATUS(st) == 128 + SIGINT,
-          "and ^X is what kills the job (128+SIGINT)");
+    check(waitpid(child, &st, 0) == child && WIFSIGNALED(st)
+          && WTERMSIG(st) == SIGINT,
+          "and ^X is what signals the job (SIGINT)");
 
     close(slave);
     close(master);

@@ -59,6 +59,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -554,6 +555,26 @@ static void stage_data(void)
         n = readv(g_pipe[0], rv, 3);
         check(n == 6 && !memcmp(rbuf, "abcdef", 6),
               msgf("readv(pipe, 1+2+3) -> \"%s\" (got %ld)", rbuf, (long)n));
+
+        /* `tr | head -c 16` used to print "Invalid argument" on win32: the
+         * CRT reports the broken pipe as EINVAL and the shim passed it on.
+         * Use a separate pipe so the one the later stages reuse stays up. */
+        int broken[2];
+        if (pipe2(broken, O_CLOEXEC)) {
+            check(0, msgf("pipe2 for the EPIPE check failed (%s)", strerror(errno)));
+        } else {
+            struct sigaction ign = {0}, old = {0};
+            ign.sa_handler = SIG_IGN;
+            sigaction(SIGPIPE, &ign, &old);
+            close(broken[0]);
+            errno = 0;
+            n = write(broken[1], "x", 1);
+            check(n == -1 && errno == EPIPE,
+                  msgf("write() to a pipe with no reader is EPIPE (got %ld, %s)",
+                       (long)n, n < 0 ? strerror(errno) : "it succeeded"));
+            close(broken[1]);
+            sigaction(SIGPIPE, &old, NULL);
+        }
 
         /* Too many segments must be refused, not attempted */
         struct iovec one = {rbuf, 1};
