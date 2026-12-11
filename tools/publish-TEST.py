@@ -177,6 +177,14 @@ def collect_entries(build_dir):
         if path.is_file() and path.suffix.lower() in sup_suffixes:
             entries.append(("tools/supervisor/" + path.relative_to(sup).as_posix(), path))
 
+    # Agent skills shipped next to the tools they document (e.g. the
+    # userland-vm skill that drives the supervisor daemon).
+    skill_root = REPO / "skills"
+    if skill_root.is_dir():
+        for path in sorted(skill_root.rglob("*")):
+            if path.is_file():
+                entries.append(("skills/" + path.relative_to(skill_root).as_posix(), path))
+
     return entries
 
 
@@ -342,6 +350,9 @@ def probe():
                "tools/supervisor/supervisor.py" in rels and
                "tools/supervisor/us.py" in rels and
                "tools/supervisor/web/app.js" in rels)
+        has_skill = (REPO / "skills").is_dir()
+        expect("probe: skills collected",
+               any(r.startswith("skills/") for r in rels) == has_skill)
 
         v1 = "v0.0-probe"
         snap = dest / v1

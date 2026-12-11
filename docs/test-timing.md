@@ -10,6 +10,7 @@
 | `tools/supervisor/selftest.py --probe`（2026-12-11） | Windows，7912 daemon，`release.test` 树，独立 data-root | 140.5 s 后在最后的 `prune --yes` 处 `TimeoutError`；前置检查全过（unit 1.1 s、daemon up 3.7 s、instances up 12.8 s、guest checks 14.1 s） | `us discovers the data-root token without --token`、`start` 无 pid、默认 inspect 无临时字段、显式 `fields=pid,rootfs` 可取均 PASS；末尾超时对应已登记的 safe-delete 批量清理钩子问题，不是本次改动 |
 | 跨 release 树重启验证（2026-12-11） | `release.test` → `release.w4`，同一临时 data-root，7913 端口 | 6.5 s（PASS） | token 值保留、两轮 `us doctor` 均 0 且来源为 `<data-root>/supervisor/token` |
 | `tools/publish-TEST.py`（2026-12-11 发布） | qcmd 沙箱外，`--env LDFLAGS=-lz`，完整 `make dist` + `pack_sdk` + 快照 | 41.2 s（exit 0） | `v0.7-git-g24f6354`，233 files / 46,223,341 bytes；独立 `--verify` PASS 1.7 s，`--list` 当前指针正确 |
+| `tools/publish-TEST.py --no-build`（2026-12-11 发布） | qcmd 沙箱外，仅快照（job-63 supervisor 在跑，跳过 `make dist`） | 4 s（exit 0） | `v0.7-git-g6cb7c93-dirty`（含 `skills/` 白名单后重发），234 files / 46,235,947 bytes；独立 `--verify` PASS，`--list` 当前指针正确 |
 | `tools/fs_selftest.ps1` | Windows | 未计时（PASS） | 90 checks，0 failures |
 | `tools/hostfs_selftest.ps1` | Windows | 未计时（PASS） | 150 checks，0 failures |
 | `/data/app/test_std/bin/test_std.exe` | `rvvm_user -prefix <rootfs> /test_std`（直接，不 ssh） | < 30 s（PASS） | 159 checks，0 failed，7 skipped；times/tms 5 项 PASS，statx 在 Windows SKIP。之前经 SSH/pty 时出现的 dup(2) 基线 FAIL 在直接运行下不复现 |

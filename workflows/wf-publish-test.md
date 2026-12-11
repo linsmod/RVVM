@@ -6,7 +6,8 @@
 
 - 需要一个**发布点**而不是再编一次：产物要固定下来、能校验、能回退。
 - 发布对象是 Win32 包：host exe + `bundle/{rootfs,system,apps}.tar.gz` + `guest-sdk`
-  + `tools/supervisor/`（daemon/CLI/web，必须随修复一起交付给客户）。
+  + `tools/supervisor/`（daemon/CLI/web，必须随修复一起交付给客户）
+  + `skills/`（仓库根的 agent 技能目录，如 `userland-vm`）。
 - 目标是本机 `dist/TEST/`，**不做** GitHub Release / 签名 / 外部渠道分发。
 
 不适用：Android APK / VirtPass SDK 发布；只编译请走 `wf-build-and-test-win32.md`。
