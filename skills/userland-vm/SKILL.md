@@ -52,6 +52,7 @@ python tools/supervisor/us.py volume rm <卷名> --yes   # 定向删除一个无
 python tools/supervisor/us.py volume ls <卷名>         # 按卷浏览（记录没了也行）
 python tools/supervisor/us.py volume tail <卷名> run.log -f
 python tools/supervisor/us.py volume get <卷名> <路径> -o out.bin
+python tools/supervisor/us.py volume put <卷名> <本地文件> [远端路径]  # 写入卷（远端路径缺省=本地文件名）
 ```
 
 - 名字格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；它同时是 guest 的
@@ -70,6 +71,7 @@ API 等价入口（要别的语言/脚本时）：`GET /api/health`、`/api/inst
 `POST /api/instances`、`POST /api/instances/<name|uuid>/exec`。
 卷级入口（实例记录不存在也可用）：`GET /api/volumes/<卷名>/fs|stat|tail`、
 `GET /api/volumes/<卷名>/fs/file?path=&offset=&limit=&raw=1`、
+`PUT /api/volumes/<卷名>/fs/file?path=`（body=原始字节，写文件/部署用）、
 `DELETE /api/volumes/<卷名>?yes=1`。`tail` 的 `follow=1` 是 SSE，游标是字节
 `offset`，断线/超时后带上次 `offset` 重连，不要自己算行号。
 **所有 API/WS 都要带 token**：HTTP `Authorization: Bearer <token>`，WS `?token=<token>`。
@@ -184,5 +186,9 @@ supervisor 起的实例不带这个授权；宿主预挂载（如 `/run/vpsessio
 - guest 里 root 无口令、ssh 只监听 127.0.0.1；不要把实例端口暴露出去。
 - guest 与真 Linux 的已知差异：Windows 上 `statx` 返回 ENOSYS；空闲提示符按 `^C`
   比旧版 busybox 多一个空行（Alpine busybox 1.37 自身行为，不是模拟器问题）。
+- **移动数据根**（`--data-root` 换目录）后：`supervisor.db` 里 `instances.data`
+  存的是卷的绝对路径，要批量改前缀；`supervisor/id_ed25519` 的 ACL 也要收紧到
+  仅属主可读（新盘继承的宽权限会让 ssh 拒绝密钥）。客户端部署文件走
+  `volume put` / PUT API，不要再拼 `<data-root>/volumes/...` 宿主路径。
 
 构建、重建 release 树、selftest 与测试基线见 `workflows/wf-build-and-test-win32.md`。
