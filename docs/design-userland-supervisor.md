@@ -85,10 +85,11 @@ daemon 启动子进程时 cwd 设为 release 目录（guest 相对路径按进�
 
 此前是「按名字排序取第一个有 `rvvm_ash` 的目录」，于是 `release.cc2.windows.x86_64`
 这种只编了 `bin` 的试验目录会被选中，实例起来 25 秒后变 `failed`，而原因（缺 bundle）
-在界面上完全不可见。token 仍按 release 树存放，但**实例状态库已挪到
-`<data-root>/supervisor.db`**（默认 `%LOCALAPPDATA%\rvvm-supervisor`），跟数据卷同处
-用户数据根、不在任何 release 树里；首次启动会把旧的 per-release DB 一次性迁移过去。
-所以重启、换树都不再丢状态，这一条也写进了启动日志。
+在界面上完全不可见。**实例状态库和凭据都已挪到 data root**：
+`<data-root>/supervisor.db`、`token`、`id_ed25519{,.pub}`（默认
+`%LOCALAPPDATA%\rvvm-supervisor`），跟数据卷同处用户数据根、不在任何 release 树里；
+首次启动会把旧的 per-release DB 和凭据一次性复制过去，保留原 token/key 值。
+所以重启、发布新树、换树都不再丢状态或换 token，这一条也写进了启动日志。
 
 daemon 单例：绑定前先 `GET /api/health` 探测目标端口，已有 daemon 应答就退出并报出
 对方的 version/release。`SO_REUSEADDR` 在 Windows 上允许第二个进程绑正在 LISTEN 的
@@ -158,7 +159,8 @@ WAL 仍不可用（`mmap(MAP_SHARED)` 返回 `ENODEV`），库请用 `journal_mo
 鉴权：`Authorization: Bearer <SUPERVISOR_TOKEN>`，**任何来源都要求 token**
 （2026-11-19 修订：loopback 不是安全边界，guest 的 socket 就是宿主 socket，
 guest 访问 127.0.0.1 与宿主本机无区别）。未显式给 token 时 daemon 自动生成并写入
-`<release>/runtime/supervisor/token`（0600），WebSocket 走 `?token=`。
+`<data-root>/supervisor/token`（0600）；旧 release 树里的 token 会在首次启动时迁移过去，
+值不变。WebSocket 走 `?token=`，Web UI 的 `localStorage` 缓存因此在发布/重启后仍然有效。
 
 错误响应统一为 `{"error": 现象, "code": 机器码, "hint": 下一步}`；老的 `error` 字段保留。
 启动失败走 HTTP 200 + `actual=failed`，结果里的 `failure: {code,message,hint,log}` 给出可操作提示。
@@ -167,7 +169,7 @@ guest 访问 127.0.0.1 与宿主本机无区别）。未显式给 token 时 daem
 ## 6. CLI（`us`）
 
 ```
-us [--url U] [--token T] [--token-file F] <command>
+us [--url U] [--token T] [--token-file F] [--data-root D] <command>
   us list                     实例表（含 uuid 与端口）
   us start NAME [--data DATA_NAME]   起实例（名字必填，打印含 uuid 的 JSON）
   us inspect <name|uuid> [FIELD ...]  全部或部分属性（JSON）

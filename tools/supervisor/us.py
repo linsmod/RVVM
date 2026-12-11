@@ -29,11 +29,13 @@ never touches the database, never spawns a core itself. Standard library only.
 Ports are allocated by the daemon and shown as information only. Every
 operation takes a name or a uuid; a port number is never an instance reference.
 
-Endpoint/token: --url/--token/--token-file flags, then US_URL / US_TOKEN /
-US_TOKEN_FILE / SUPERVISOR_TOKEN, then the newest
-release.*/runtime/supervisor/token, then http://127.0.0.1:7911. The daemon
-requires a token: loopback is not an authentication boundary (a guest shares
-the host's network stack), so leaving it empty is not a fallback.
+Endpoint/token: --url/--token/--token-file/--data-root flags, then US_URL /
+US_TOKEN / US_TOKEN_FILE / SUPERVISOR_TOKEN / US_DATA_ROOT, then
+<data-root>/supervisor/token, then the newest
+release.*/runtime/supervisor/token for an older daemon, then
+http://127.0.0.1:7911. Credentials live in the data root so publishing a new
+release tree does not change them. The daemon requires a token: loopback is
+not an authentication boundary (a guest shares the host's network stack).
 """
 
 import argparse
@@ -63,18 +65,18 @@ def ref_path(ref, suffix=""):
 
 # Set by main() from the flags; call() is used by every command, so keeping
 # the options here avoids threading them through seven signatures.
-OPTS = {"url": None, "token": None, "token_file": None}
+OPTS = {"url": None, "token": None, "token_file": None, "data_root": None}
 
 
 def parse_globals(argv):
-    """Pull --url/--token/--token-file (and = spellings) out of argv, wherever
-    they appear, and return the command and its own arguments."""
+    """Pull --url/--token/--token-file/--data-root (and = spellings) out of
+    argv, wherever they appear, and return the command and its own arguments."""
     rest = []
     i = 0
     while i < len(argv):
         a = argv[i]
         key = None
-        if a in ("--url", "--token", "--token-file") and i + 1 < len(argv):
+        if a in ("--url", "--token", "--token-file", "--data-root") and i + 1 < len(argv):
             key, val = a[2:].replace("-", "_"), argv[i + 1]
             i += 2
         elif a.startswith("--url="):
@@ -86,6 +88,9 @@ def parse_globals(argv):
         elif a.startswith("--token="):
             key, val = "token", a.split("=", 1)[1]
             i += 1
+        elif a.startswith("--data-root="):
+            key, val = "data_root", a.split("=", 1)[1]
+            i += 1
         else:
             rest.append(a)
             i += 1
@@ -94,13 +99,31 @@ def parse_globals(argv):
     return rest
 
 
+def default_data_root():
+    """Mirror supervisor.py's default so CLI and daemon pick the same stable
+    credential path. It is deliberately a small duplicate: the CLI is a thin
+    API client and imports no daemon internals."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "rvvm-supervisor")
+
+
 def default_token_file():
-    """The daemon writes its generated token beside its database. With several
-    release trees, the newest token wins; an explicit --token/-file or env var
-    always overrides this."""
+    """Pick the daemon's token: explicit path, then the stable data-root copy,
+    then the old release-local copy for a daemon that predates the migration.
+    The release-local fallback is sorted by mtime only because that is what an
+    old daemon used; it is no longer the primary source."""
     path = OPTS["token_file"] or os.environ.get("US_TOKEN_FILE")
     if path:
         return path
+    data_root = OPTS["data_root"] or os.environ.get("US_DATA_ROOT") or \
+        default_data_root()
+    stable = os.path.join(data_root, "supervisor", "token")
+    if os.path.isfile(stable):
+        return stable
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.dirname(os.path.dirname(here))
     candidates = []
@@ -131,6 +154,18 @@ def token_value():
             return f.read().strip()
     except OSError:
         return ""
+
+
+def token_source_label(path):
+    """Name the token source without printing a token or a host path."""
+    if not path:
+        return "--token-file"
+    norm = path.replace("\\", "/")
+    if "/runtime/supervisor/token" in norm:
+        return "<release>/runtime/supervisor/token"
+    if norm.endswith("/supervisor/token"):
+        return "<data-root>/supervisor/token"
+    return os.path.basename(path)
 
 
 def die(msg):
@@ -690,9 +725,7 @@ def cmd_doctor(_):
         if explicit:
             source = "显式指定"
         else:
-            path = default_token_file()
-            source = (os.path.basename(os.path.dirname(os.path.dirname(path))) +
-                      "/runtime/supervisor/token") if path else "--token-file"
+            source = token_source_label(default_token_file())
         print("token   : 已提供（%s）；值不显示" % source)
     else:
         print("token   : 缺失 -> 用 --token、--token-file 或 US_TOKEN")

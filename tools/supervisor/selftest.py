@@ -27,8 +27,9 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUPERVISOR = os.path.join(HERE, "supervisor.py")
-KEY_REL = os.path.join("runtime", "supervisor", "id_ed25519")
-TOKEN_REL = os.path.join("runtime", "supervisor", "token")
+US = os.path.join(HERE, "us.py")
+KEY_REL = os.path.join("supervisor", "id_ed25519")
+TOKEN_REL = os.path.join("supervisor", "token")
 KNOWN_HOSTS = "NUL" if os.name == "nt" else "/dev/null"
 
 
@@ -318,7 +319,7 @@ def main():
         token = args.token
         if not token:
             try:
-                with open(os.path.join(release, TOKEN_REL), "r",
+                with open(os.path.join(data_root, TOKEN_REL), "r",
                           encoding="utf-8") as f:
                     token = f.read().strip()
             except OSError:
@@ -326,6 +327,20 @@ def main():
         fails += check(bool(token), "daemon has a token")
         if not token:
             return 1
+
+        # The CLI must find this token from the data root on its own: that is
+        # the bug where a published release tree changed which token `us`
+        # picked and the customer's flow died with 401.
+        env = os.environ.copy()
+        for key in ("US_TOKEN", "SUPERVISOR_TOKEN", "US_TOKEN_FILE"):
+            env.pop(key, None)
+        cli = subprocess.run(
+            [sys.executable, US, "--url", "http://127.0.0.1:%d" % args.daemon_port,
+             "--data-root", data_root, "doctor"],
+            cwd=HERE, env=env, capture_output=True, text=True, timeout=30)
+        fails += check(cli.returncode == 0 and "doctor  : OK" in cli.stdout,
+                       "us discovers the data-root token without --token "
+                       "(rc=%s, %s)" % (cli.returncode, cli.stderr.strip()[:160]))
 
         for asset in ("/app.js", "/style.css"):
             try:
@@ -536,7 +551,7 @@ def main():
                     "grep '^btime ' /proc/stat; ",
                     "echo @@IDENTITY@@; uname -a; head -1 /proc/mounts",
                 ])
-                key = os.path.join(release, KEY_REL)
+                key = os.path.join(data_root, KEY_REL)
                 r = run_ssh(key, p1, command)
                 sections = {tag: part(r.stdout, tag) for tag in (
                     "READY", "PERSIST", "MODES", "HOSTFS", "STATFS", "INODE",

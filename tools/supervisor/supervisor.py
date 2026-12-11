@@ -100,6 +100,7 @@ def now_iso():
 
 
 VOLUMES_SUBDIR = "volumes"
+CRED_SUBDIR = "supervisor"
 
 
 def default_data_root():
@@ -121,6 +122,76 @@ def default_data_root():
 def stable_db_path(data_root):
     """State lives beside the data volumes, not inside a replaceable release."""
     return os.path.join(data_root, "supervisor.db")
+
+
+def stable_cred_dir(data_root):
+    """Credentials live beside the DB and volumes for the same reason: a
+    release tree is a replaceable build artifact, and a token or an ssh key
+    tied to it changes the moment a new tree is published."""
+    return os.path.join(data_root, CRED_SUBDIR)
+
+
+def stable_token_path(data_root):
+    return os.path.join(stable_cred_dir(data_root), "token")
+
+
+def stable_key_paths(data_root):
+    key = os.path.join(stable_cred_dir(data_root), "id_ed25519")
+    return key, key + ".pub"
+
+
+def ensure_cred_dir(data_root):
+    d = stable_cred_dir(data_root)
+    os.makedirs(d, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def migrate_legacy_file(legacy, target, label):
+    """Copy a credential from the daemon's old release-local home once.
+
+    The value is preserved, not regenerated: clients may already hold the
+    token, and live instances already have this ssh key's public half in their
+    own auth.pub. The old file is left in place as a rollback path."""
+    if os.path.exists(target) or not os.path.isfile(legacy):
+        return False
+    ensure_cred_dir(os.path.dirname(os.path.dirname(target)))
+    shutil.copyfile(legacy, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    log_line("migrated %s to data-root: %s" % (label, target))
+    return True
+
+
+def ensure_stable_token(data_root, release, explicit=""):
+    """Return (token, source). Explicit --token stays the caller's own and
+    never writes a file the CLI might mistake for the daemon's token."""
+    if explicit:
+        return explicit, "set"
+    target = stable_token_path(data_root)
+    legacy = os.path.join(release, "runtime", "supervisor", "token")
+    moved = migrate_legacy_file(legacy, target, "token")
+    if not os.path.isfile(target):
+        ensure_cred_dir(data_root)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secrets.token_urlsafe(32) + "\n")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        with open(target, "r", encoding="utf-8") as f:
+            return f.read().strip(), "data-root token (generated)"
+    with open(target, "r", encoding="utf-8") as f:
+        token = f.read().strip()
+    if not token:
+        raise RuntimeError("empty token file: %s" % target)
+    return token, "data-root token%s" % (" (migrated)" if moved else "")
 
 
 def migrate_legacy_db(release, target):
@@ -460,34 +531,10 @@ def public_core(info):
 
 
 # ---------------------------------------------------------------- token
-
-def token_path(release):
-    return os.path.join(release, "runtime", "supervisor", "token")
-
-
-def load_or_create_token(release):
-    """Return (token, path, generated). A token is mandatory: loopback is not
-    an authentication boundary here, because a guest's sockets are the host's
-    sockets and a guest sees 127.0.0.1. The file is the stable, copyable half
-    for the CLI and the web UI; an explicit --token stays the caller's own."""
-    path = token_path(release)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            token = f.read().strip()
-        if token:
-            return token, path, False
-    except OSError:
-        pass
-    token = secrets.token_urlsafe(32)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(token + "\n")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return token, path, True
+#
+# Token creation now lives with the other data-root credentials above: the
+# release tree is a build artifact and must not decide which token a daemon
+# uses. See ensure_stable_token().
 
 
 # ---------------------------------------------------------------- database
@@ -620,20 +667,40 @@ class Supervisor:
         self.data_root = os.path.abspath(data_root or default_data_root())
         self.volumes_dir = os.path.join(self.data_root, VOLUMES_SUBDIR)
         os.makedirs(self.volumes_dir, exist_ok=True)
-        self.ssh_key, self.ssh_pub = self._ensure_ssh_key()
+        # Credentials are prepared only after the duplicate-daemon probe in
+        # main(): a second start must not create or migrate files for a daemon
+        # that is already serving. start()/ssh_args() require this to have run.
+        self.ssh_key = ""
+        self.ssh_pub = ""
 
-    def _ensure_ssh_key(self):
-        """One daemon-owned ed25519 pair: the private key is what the daemon
-        (and only it) uses to reach instances. The public half is written into
-        each instance's own run directory by start(), where vpshhd plants it
-        for root and switches tinysshd to publickey auth. Without auth.pub the
-        guest keeps the dev none-auth behaviour."""
-        key = os.path.join(self.sup_dir, "id_ed25519")
-        pub = key + ".pub"
+    def ensure_ssh_key(self):
+        """One daemon-owned ed25519 pair in the data root: the private key is
+        what the daemon uses to reach instances. The public half is written
+        into each instance's own run directory by start(), where vpshhd plants
+        it for root and switches tinysshd to publickey auth. Without auth.pub
+        the guest keeps the dev none-auth behaviour."""
+        key, pub = stable_key_paths(self.data_root)
+        ensure_cred_dir(self.data_root)
+        legacy_key = os.path.join(self.sup_dir, "id_ed25519")
+        legacy_pub = legacy_key + ".pub"
+        migrate_legacy_file(legacy_key, key, "instance ssh key")
+        if os.path.isfile(legacy_pub):
+            migrate_legacy_file(legacy_pub, pub, "instance ssh public key")
         if not os.path.isfile(key):
             subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q",
                             "-f", key], check=True)
             log_line("generated instance ssh key %s" % key)
+        if not os.path.isfile(pub):
+            with open(key, "rb") as fin, open(pub, "wb") as fout:
+                subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", key],
+                               check=True, stdout=fout, stderr=subprocess.DEVNULL)
+            log_line("rebuilt instance ssh public key %s" % pub)
+        for path in (key, pub):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        self.ssh_key, self.ssh_pub = key, pub
         return key, pub
 
     def run_dir(self, port):
@@ -2241,14 +2308,10 @@ def main():
         print("supervisor: already running at http://%s:%s/ (%s)"
               % (host, port, holder))
         return
-    # The token is created after the duplicate-daemon probe: a second start
-    # must not rewrite the token of the daemon that is already serving.
-    if args.token:
-        token = args.token
-        token_src = "set"
-    else:
-        token, token_file, generated = load_or_create_token(release)
-        token_src = "file %s%s" % (token_file, " (generated)" if generated else "")
+    # Credentials are created/migrated after the duplicate-daemon probe: a
+    # second start must not rewrite anything for the daemon already serving.
+    token, token_src = ensure_stable_token(data_root, release, args.token)
+    sup.ensure_ssh_key()
     httpd = ThreadingHTTPServer((host, int(port)),
                                 make_handler(sup, token))
     log_line("supervisor %s: release=%s db=%s bind=%s token=%s data=%s"

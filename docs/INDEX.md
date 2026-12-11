@@ -19,6 +19,7 @@
 | `task-volume-api.md` | 执行 | 卷级 API 与日志流的自包含执行记录：P0 卷访问层、P1 tail/SSE、selftest、恢复点 |
 | `task-web-redesign.md` | 执行 | supervisor web 极简改版：布局、名字必填、日志 Tab、只读 DATA 文件浏览器的自包含恢复点 |
 | `task-supervisor-doctor.md` | 执行 | supervisor 产品化第一刀：`us doctor`、统一错误提示、真实启动阶段显示的自包含恢复点 |
+| `task-supervisor-stable-credentials.md` | 执行 | 发布前修复：token/SSH key 从 release 树迁到 data-root，CLI 统一读取凭据的自包含恢复点 |
 | `task-interruptible-waits.md` | 执行 | 让 guest 线程能从宿主阻塞调用（accept/recv/write）里被收掉：现状盘点、统一等待原语、验证记录；connect 试过回退 |
 | `task-host-info-exposure.md` | 执行 | 宿主信息暴露审计与 8 次提交的批量修复：P0 hostfs/supervisor 鉴权、P1 元数据/构建路径，含恢复点与测试配方 |
 | `fix-host-info-exposure.md` | 修复史 | 上述修复的现象/根因/修法表/验证/遗留（C1–C8 commit） |

@@ -7,6 +7,8 @@
 |---|---|---|---|
 | `tools/supervisor/selftest.py`（默认 fast） | Windows，独立测试 release + 7912 daemon，单实例 | 12.3 s（PASS，2026-12-09，含 `volume rm` 4 项 + 卷级 API/SSE 7 项）；历史 12.0 s / 9.1 s / 17.5 s | 2026-12-09 加入卷级只读 API 与 `tail`/SSE 检查（游标、reset、tail 尾行、追加跟随、流中删卷，约 3 s）；此前已有 `unit_checks`、`volume rm` 防呆；分段 daemon 2.5 s、实例约 9 s、清理 12 s |
 | `tools/supervisor/selftest.py --full` | 同上，两实例并行 + 一次 ssh | 18.0 s（PASS，2026-12-09）；历史 17.2 s / 14.2 s / 26.1 s | 在 fast 基础上加 guest 侧 `/run` 隔离、`/persist` 写入、hostfs 拒绝、statfs/inode/uptime/uname，以及卷级与实例级浏览器/`us tail` 对照；本次分段：guest 13.0 s、清理 18.0 s（累计时间） |
+| `tools/supervisor/selftest.py --probe`（2026-12-11） | Windows，7912 daemon，`release.test` 树，独立 data-root | 142.7 s 后在最后的 `prune --yes` 处 `TimeoutError`；前置检查全过（unit 1.2 s、daemon up 3.8 s、instances up 13.9 s、guest checks 15.3 s） | 新增的 `us discovers the data-root token without --token` PASS；末尾超时对应已登记的 safe-delete 批量清理钩子问题，不是本次凭据改动 |
+| 跨 release 树重启验证（2026-12-11） | `release.test` → `release.w4`，同一临时 data-root，7913 端口 | 6.5 s（PASS） | token 值保留、两轮 `us doctor` 均 0 且来源为 `<data-root>/supervisor/token` |
 | `tools/fs_selftest.ps1` | Windows | 未计时（PASS） | 90 checks，0 failures |
 | `tools/hostfs_selftest.ps1` | Windows | 未计时（PASS） | 150 checks，0 failures |
 | `/data/app/test_std/bin/test_std.exe` | `rvvm_user -prefix <rootfs> /test_std`（直接，不 ssh） | < 30 s（PASS） | 159 checks，0 failed，7 skipped；times/tms 5 项 PASS，statx 在 Windows SKIP。之前经 SSH/pty 时出现的 dup(2) 基线 FAIL 在直接运行下不复现 |
