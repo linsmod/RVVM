@@ -28,6 +28,8 @@ never touches the database, never spawns a core itself. Standard library only.
 
 Ports are allocated by the daemon and shown as information only. Every
 operation takes a name or a uuid; a port number is never an instance reference.
+A core PID and its per-start rootfs directory are diagnostics, not identity:
+they are absent from default views; ask `us inspect REF pid rootfs` when needed.
 
 Endpoint/token: --url/--token/--token-file/--data-root flags, then US_URL /
 US_TOKEN / US_TOKEN_FILE / SUPERVISOR_TOKEN / US_DATA_ROOT, then
@@ -330,7 +332,7 @@ def cmd_start(rest):
         sys.exit(1)
     # Print the identity first: callers confirm the uuid instead of a port.
     print(json.dumps({k: data.get(k) for k in
-                      ("name", "uuid", "port", "actual", "data", "pid")},
+                      ("name", "uuid", "port", "actual", "data")},
                      ensure_ascii=False))
 
 
@@ -364,7 +366,7 @@ def cmd_restart(rest):
         report_start_failure(data, a.ref, sys.stderr)
         sys.exit(1)
     print(json.dumps({k: data.get(k) for k in
-                      ("name", "uuid", "port", "actual", "data", "pid")},
+                      ("name", "uuid", "port", "actual", "data")},
                      ensure_ascii=False))
 
 

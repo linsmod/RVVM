@@ -5,6 +5,8 @@ This is the release half of the pipeline. build_virtpass.ps1 compiles and leaves
 artifacts in a mutable release tree; this script turns them into an immutable
 snapshot under dist/TEST/<version>/, records what is in it, verifies it, and
 moves a small current.json pointer. A rollback only moves that pointer back.
+The snapshot also carries tools/supervisor/ (daemon, CLI and web): a host
+binary alone would not deliver supervisor fixes to the customer.
 
 Why a separate step:
   - the build tree is mutable: relinks replace exes, packers rewrite tarballs,
@@ -165,6 +167,15 @@ def collect_entries(build_dir):
     for path in sorted(sdk.rglob("*")):
         if path.is_file():
             entries.append(("guest-sdk/" + path.relative_to(sdk).as_posix(), path))
+
+    # The supervisor is a shipped tool, not build debris: its daemon/CLI/web
+    # files are what the customer runs to start and drive instances. Without
+    # them a TEST snapshot would carry a fixed core but not the fix itself.
+    sup = HERE / "supervisor"
+    sup_suffixes = {".py", ".ps1", ".cmd", ".js", ".css", ".html"}
+    for path in sorted(sup.rglob("*")):
+        if path.is_file() and path.suffix.lower() in sup_suffixes:
+            entries.append(("tools/supervisor/" + path.relative_to(sup).as_posix(), path))
 
     return entries
 
@@ -327,6 +338,10 @@ def probe():
         expect("probe: static library excluded", all("librvvm.a" not in r for r in rels))
         expect("probe: dist runtime junk excluded", all("user-runtime.log" not in r for r in rels))
         expect("probe: guest-sdk collected", any(r.startswith("guest-sdk/") for r in rels))
+        expect("probe: supervisor tools collected",
+               "tools/supervisor/supervisor.py" in rels and
+               "tools/supervisor/us.py" in rels and
+               "tools/supervisor/web/app.js" in rels)
 
         v1 = "v0.0-probe"
         snap = dest / v1

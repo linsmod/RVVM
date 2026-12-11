@@ -74,9 +74,15 @@ def label_to_hostname(label):
 
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
-INSPECT_FIELDS = ("uuid", "name", "port", "actual", "stage", "desired", "data",
-                  "rootfs", "log_path", "started_at", "stopped_at", "pid",
-                  "tcp", "ssh_ready", "note")
+# Default views carry identity and state only. A core's PID and its per-start
+# rootfs directory are diagnostics: they change on every restart and must not
+# be mistaken for identity by a client that caches an API response. They stay
+# available through an explicit `inspect?fields=...` request.
+STABLE_INSPECT_FIELDS = ("uuid", "name", "port", "actual", "stage", "desired",
+                         "data", "log_path", "started_at", "stopped_at",
+                         "tcp", "ssh_ready", "note")
+EPHEMERAL_INSPECT_FIELDS = ("pid", "rootfs", "registry")
+INSPECT_FIELDS = STABLE_INSPECT_FIELDS + EPHEMERAL_INSPECT_FIELDS
 
 
 def valid_name(name):
@@ -868,12 +874,14 @@ class Supervisor:
 
     # -- listing -----------------------------------------------------------
 
-    def public_instance(self, item):
+    def public_instance(self, item, diagnostic=False):
         """The API view of a row: no absolute host paths.
 
         rootfs/log_path are useful to the daemon, not to a client that could be
-        the guest itself. The basenames keep them identifiable; the full paths
-        stay in the database and the daemon's own log."""
+        the guest itself. The basenames keep diagnostics identifiable; the full
+        paths stay in the database and the daemon's own log. PID and the
+        per-start rootfs basename are hidden from default views because they
+        change on every restart - explicit inspect fields still expose them."""
         item = dict(item)
         for key in ("rootfs", "log_path", "data"):
             if item.get(key):
@@ -883,6 +891,9 @@ class Supervisor:
         if note:
             item["note"] = note.replace(self.release,
                                         os.path.basename(self.release))
+        if not diagnostic:
+            for key in EPHEMERAL_INSPECT_FIELDS:
+                item.pop(key, None)
         return item
 
     def listing(self):
@@ -972,7 +983,7 @@ class Supervisor:
 
     def inspect(self, ref, fields=None):
         row = self.resolve(ref)
-        item = self.public_instance(dict(row))
+        item = self.public_instance(dict(row), diagnostic=True)
         item["name"] = item.pop("label", None)
         item["tcp"] = tcp_open(row["port"]) if row["actual"] in (
             "starting", "running") else False
@@ -983,10 +994,8 @@ class Supervisor:
             if unknown:
                 raise ApiError(400, "unknown field(s): %s (available: %s)"
                                % (", ".join(unknown), ", ".join(INSPECT_FIELDS)))
-            item = {f: item.get(f) for f in fields}
-        else:
-            item = {f: item.get(f) for f in INSPECT_FIELDS}
-        return item
+            return {f: item.get(f) for f in fields}
+        return {f: item.get(f) for f in STABLE_INSPECT_FIELDS}
 
     # -- port allocation ---------------------------------------------------
 
@@ -1438,10 +1447,13 @@ class Supervisor:
         os.makedirs(d, exist_ok=True)
         return d
 
-    def start_result(self, port, actual, pid=None, failure=None):
-        """What a caller needs to confirm and address the new instance."""
+    def start_result(self, port, actual, failure=None):
+        """What a caller needs to confirm and address the new instance.
+
+        No PID here: it is a per-start diagnostic, not an id. Use uuid/name
+        for every later call, and `inspect?fields=pid` when debugging."""
         row = self.db.instance(port)
-        out = {"port": port, "actual": actual, "pid": pid,
+        out = {"port": port, "actual": actual,
                "name": row["label"] if row else None,
                "uuid": row["uuid"] if row else None,
                "data": os.path.basename(row["data"])
@@ -1601,7 +1613,7 @@ class Supervisor:
         if outcome == "ready":
             self.db.set(port, actual="running", pid=pid, stage="done")
             self.db.event(port, "running", "pid=%s, sshd ready" % pid)
-            return self.start_result(port, "running", pid)
+            return self.start_result(port, "running")
         if outcome == "dead":
             message = "core exited before sshd was ready"
             if rc is not None:

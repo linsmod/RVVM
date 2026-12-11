@@ -200,6 +200,9 @@ vm --start NAME          没有 running 实例时按这个名字先起一个
 
 **身份**：名字必填，uuid 由 daemon 生成并成为一等字段（旧库迁移时补生成）。
 所有操作用名字或 uuid 寻址，端口只是属性；纯数字名字被拒绝，以免和端口写法混淆。
+`pid` 与每实例运行时的 `rootfs/<port>-<uuid8>` 是诊断值，每次启动都会变：
+`us start`/`restart` 的默认 JSON、`us inspect` 默认字段和 `/api/instances` 列表都不再返回它们，
+需要时用 `us inspect <ref> pid rootfs` 显式取。稳定身份是 uuid，稳定存储是 `data` 卷。
 uuid 精确匹配优先；命中多个同名行时返回 409 要求改用 uuid。
 `start()` 拒绝与**运行中/启动中**实例重名；停掉旧实例后可复用同一个名字。
 旧库里的无名行可在页面改名，重复行仍可用 uuid 精确操作。

@@ -51,6 +51,16 @@
 - 旧凭据文件保留，迁移失败时可把 `-data-root/supervisor/` 下对应文件移回 release 旧路径。
 - 若 selftest 因环境（safe-delete 钩子、用户实例占用端口）失败，按 `issues/INDEX.md` 既有记录区分，不误判为本次修复。
 
+## 追加防呆（2026-12-11，用户确认后）
+
+临时身份值的暴露面也已收敛：
+
+- `us start` / `us restart` 默认 JSON 不再带 `pid`；
+- `/api/instances` 列表与 `us inspect` 默认字段不再返回 `pid`、`rootfs`、`registry`；
+- 这三个值仍可由 `us inspect <ref> pid rootfs registry` 显式取到，仅用于诊断；
+- `tools/supervisor/selftest.py` 增加两条判据：`start` 无 pid、默认 inspect 无临时字段且显式 fields 可取；
+- `tools/publish-TEST.py` 现在把 `tools/supervisor/` 一起放进快照，否则客户拿不到这些修复。
+
 ## 进度
 
 - [x] 任务文档
@@ -58,3 +68,5 @@
 - [x] CLI 默认读取与 doctor 标签
 - [x] selftest 与回归（跨 release 重启验证 PASS；fast selftest 末尾 prune 超时为已登记环境问题）
 - [x] 文档、索引、提交
+- [x] 临时字段防呆与 selftest 判据
+- [x] publish-TEST 纳入 tools/supervisor

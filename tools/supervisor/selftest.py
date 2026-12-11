@@ -400,8 +400,9 @@ def main():
                                  port=args.daemon_port), labels))
         for label, (code, body) in zip(labels, results):
             ok = code == 200 and body.get("actual") == "running" and \
-                bool(body.get("uuid")) and body.get("name") == label
-            fails += check(ok, "instance %s starts with uuid (got %s %s)"
+                bool(body.get("uuid")) and body.get("name") == label and \
+                "pid" not in body
+            fails += check(ok, "instance %s starts with uuid, no pid (got %s %s)"
                            % (label, code, body))
             if ok:
                 items.append(body)
@@ -437,6 +438,14 @@ def main():
             fails += check(no_host_paths(listing), "instances has no host paths")
             insts = {i.get("uuid"): i
                      for i in (listing.get("instances") or [])}
+
+            def rootfs_of(ref):
+                code, field = api(
+                    token, "GET",
+                    "/api/instances/%s/inspect?fields=rootfs" % ref,
+                    port=args.daemon_port)
+                return field.get("rootfs", "") if code == 200 else ""
+
             for ref in [r for r in (ref1, ref2) if r]:
                 inst = insts.get(ref, {})
                 fails += check(
@@ -456,7 +465,7 @@ def main():
                            "inspect exposes stage (got %s %s)" % (code, st))
 
             dname = insts.get(ref1, {}).get("data") or ""
-            rootfs_name = insts.get(ref1, {}).get("rootfs", "")
+            rootfs_name = rootfs_of(ref1)
             fails += check(bool(dname) and not any(
                 sep in dname for sep in ("/", "\\")),
                 "data is a name, not a host path (%s)" % dname)
@@ -468,9 +477,18 @@ def main():
                              port=args.daemon_port)
             fails += check(code == 200 and full.get("uuid") == ref1 and
                            full.get("name") == "selftest" and
-                           "port" in full and "actual" in full,
-                           "inspect returns all attributes (got %s %s)"
-                           % (code, full))
+                           "port" in full and "actual" in full and
+                           not any(k in full for k in ("pid", "rootfs", "registry")),
+                           "inspect default hides ephemeral diagnostics "
+                           "(got %s %s)" % (code, full))
+            code, diag = api(
+                token, "GET",
+                "/api/instances/%s/inspect?fields=pid,rootfs" % ref1,
+                port=args.daemon_port)
+            fails += check(code == 200 and "pid" in diag and
+                           bool(diag.get("rootfs")),
+                           "inspect exposes pid/rootfs only when asked "
+                           "(got %s %s)" % (code, diag))
             code, subset = api(
                 token, "GET",
                 "/api/instances/%s/inspect?fields=uuid,name" % ref1,
@@ -666,7 +684,7 @@ def main():
                     port=args.daemon_port)
 
         for ref in [r for r in (ref1, ref2) if r]:
-            name = insts.get(ref, {}).get("rootfs", "")
+            name = rootfs_of(ref)
             if not name:
                 continue
             base = os.path.join(release, "runtime", "roots", name)
