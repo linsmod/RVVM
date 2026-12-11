@@ -40,11 +40,13 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -159,6 +161,193 @@ def do_build(build_dir_arg, jobs, make_exe):
     cache = build_dir / "bundle" / ".apkcache"
     run_checked([sys.executable, str(HERE / "pack_sdk.py"),
                  "--out", str(sdk), "--cache", str(cache)], REPO)
+
+
+# ---------------------------------------------------------------------------
+# Default rootfs for a bare `rvvm_user_x86_64.exe`
+#
+# rvvm_user does not read bundle/: its default prefix is ./runtime/rootfs, a
+# plain directory the *host* materializes (vp_bundle_mount in vp_bundle.c).
+# A published snapshot therefore has to carry that tree itself, or the exe
+# boots into "Failed to open ELF /bin/busybox". The materialization below
+# mirrors the C code: rootfs.tar.gz, then system.tar.gz over it, then every
+# apps/<id>.vapp unpacked to data/app/<id>. Archive symlinks become copies of
+# their target - Windows cannot create them and the C extractor does the same.
+# ---------------------------------------------------------------------------
+
+BUNDLE_INITTAB = (
+    "# Written by the VirtPass host at install time (handover.md, Step 2).\n"
+    "#\n"
+    "# The archive ships Alpine's inittab, whose sysinit is /sbin/openrc - a\n"
+    "# package the minirootfs does not contain - so it never reaches a shell.\n"
+    "# This one runs a shell on the run's own console instead: a userland guest\n"
+    "# has exactly one terminal, which the core answers as /dev/console and as\n"
+    "# every /dev/ttyN (so it works whatever tty an inittab names).\n"
+    "tty1::respawn:/bin/sh\n"
+)
+
+
+def _norm_tar_name(name):
+    while name.startswith("./"):
+        name = name[2:]
+    return name
+
+
+def _resolve_link(name, linkname, members, hardlink):
+    """Map a tar link member to the archive member holding its content."""
+    if hardlink or linkname.startswith("/"):
+        target = posixpath.normpath(linkname.lstrip("/"))
+    else:
+        target = posixpath.normpath(
+            posixpath.join(posixpath.dirname(name), linkname))
+    seen = set()
+    while target in members and target not in seen:
+        seen.add(target)
+        m = members[target]
+        if not (m.issym() or m.islnk()):
+            break
+        if m.islnk():
+            target = posixpath.normpath(m.linkname.lstrip("/"))
+        elif m.linkname.startswith("/"):
+            target = m.linkname.lstrip("/")
+        else:
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(target), m.linkname))
+    return target
+
+
+def extract_layer(tar_path, dest):
+    """Extract one bundle layer into dest. Symlinks are written as regular
+    files containing their target's bytes."""
+    with tarfile.open(str(tar_path), "r:gz") as tar:
+        members = {}
+        order = []
+        for m in tar.getmembers():
+            name = _norm_tar_name(m.name)
+            if not name or name == ".":
+                continue
+            members[name] = m
+            order.append(name)
+        for name in order:
+            if members[name].isdir():
+                (dest / name).mkdir(parents=True, exist_ok=True)
+        payloads = {}
+        links = []
+        for name in order:
+            m = members[name]
+            if m.isfile():
+                f = tar.extractfile(m)
+                payload = f.read() if f else b""
+                payloads[name] = payload
+                path = dest / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+            elif m.issym() or m.islnk():
+                links.append((name, m))
+        for name, m in links:
+            target = _resolve_link(name, m.linkname, members, m.islnk())
+            payload = payloads.get(target)
+            if payload is None:
+                tm = members.get(target)
+                if tm is not None and tm.isfile():
+                    f = tar.extractfile(tm)
+                    payload = f.read() if f else b""
+            if payload is None:
+                continue
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+
+
+def install_vapp(app_id, blob, app_root, data_root):
+    """Unpack one <id>.vapp (a zip) the way vp_app_install does:
+    meta.json + files/** land in data/app/<id>, an empty data/data/<id>
+    is created, and the id joins data/system/packages.list."""
+    app_dir = app_root / app_id
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename
+            if rel == "meta.json":
+                out = app_dir / "meta.json"
+            elif rel.startswith("files/") and len(rel) > len("files/"):
+                out = app_dir / rel[len("files/"):]
+            else:
+                continue
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(zf.read(info))
+    (data_root / app_id).mkdir(parents=True, exist_ok=True)
+    listing = app_root.parent / "system" / "packages.list"
+    listing.parent.mkdir(parents=True, exist_ok=True)
+    known = listing.read_text(encoding="utf-8").splitlines() \
+        if listing.is_file() else []
+    if app_id not in known:
+        with open(listing, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(app_id + "\n")
+
+
+def provision_apps(apps_tar, dest):
+    app_root = dest / "data" / "app"
+    data_root = dest / "data" / "data"
+    with tarfile.open(str(apps_tar), "r:gz") as tar:
+        for m in tar.getmembers():
+            name = _norm_tar_name(m.name)
+            if (not name.startswith("apps/") or not name.endswith(".vapp")
+                    or not m.isfile()):
+                continue
+            app_id = name[len("apps/"):-len(".vapp")]
+            f = tar.extractfile(m)
+            if f:
+                install_vapp(app_id, f.read(), app_root, data_root)
+
+
+def write_bundle_stamp(dest, stamp, archive):
+    """The .vp/<stamp> file vp_bundle_mount checks before re-extracting:
+    'size=<bytes>\\nmtime=<epoch>\\n' of the archive it was built from."""
+    st = archive.stat()
+    vp_dir = dest / ".vp"
+    vp_dir.mkdir(exist_ok=True)
+    (vp_dir / stamp).write_text(
+        "size=%d\nmtime=%d\n" % (st.st_size, int(st.st_mtime)),
+        encoding="utf-8")
+
+
+def materialize_rootfs(bundle_dir, dest):
+    """Build <dest> as the guest rootfs from the bundle archives, the same
+    tree vp_bundle_mount would write next to a host exe."""
+    rootfs_tar = bundle_dir / "rootfs.tar.gz"
+    system_tar = bundle_dir / "system.tar.gz"
+    apps_tar = bundle_dir / "apps.tar.gz"
+    extract_layer(rootfs_tar, dest)
+    if system_tar.is_file():
+        extract_layer(system_tar, dest)
+        write_bundle_stamp(dest, "system", system_tar)
+    if apps_tar.is_file():
+        provision_apps(apps_tar, dest)
+        write_bundle_stamp(dest, "apps", apps_tar)
+    # Same extras the C mount writes: dev/pts for devpts, inittab only when
+    # the archive did not ship one.
+    (dest / "dev" / "pts").mkdir(parents=True, exist_ok=True)
+    if not (dest / "etc" / "inittab").is_file():
+        (dest / "etc").mkdir(parents=True, exist_ok=True)
+        (dest / "etc" / "inittab").write_text(BUNDLE_INITTAB, encoding="utf-8")
+    write_bundle_stamp(dest, "install", rootfs_tar)
+
+
+def rootfs_entries(build_dir):
+    """Materialize the default rootfs into a temp dir and return it as
+    (rel, src) entries under runtime/rootfs/. Caller keeps the temp dir
+    alive until staging is done."""
+    tmp = tempfile.TemporaryDirectory(prefix="rvvm-rootfs-")
+    root = Path(tmp.name) / "rootfs"
+    materialize_rootfs(build_dir / "bundle", root)
+    entries = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            entries.append(("runtime/rootfs/" +
+                            path.relative_to(root).as_posix(), path))
+    return tmp, entries
 
 
 def collect_entries(build_dir):
@@ -414,6 +603,13 @@ def probe():
         expect("probe: skills collected",
                any(r.startswith("skills/") for r in rels) == has_skill)
 
+        rf_tmp = root / "rf"
+        materialize_rootfs(bundle, rf_tmp)
+        expect("probe: default rootfs materialized",
+               (rf_tmp / "marker").is_file() and
+               (rf_tmp / ".vp" / "install").is_file() and
+               (rf_tmp / "dev" / "pts").is_dir())
+
         v1 = "v0.0-probe"
         snap = dest / snapshot_name(v1)
         write_snapshot(snap, entries, build_manifest(v1, "override", src, entries))
@@ -470,8 +666,15 @@ def publish(args):
     if snapshot.exists():
         shutil.rmtree(str(snapshot))
 
-    manifest = build_manifest(version, source, build_dir, entries)
-    write_snapshot(snapshot, entries, manifest)
+    # The default rootfs rvvm_user boots from: materialized from this
+    # snapshot's own bundle, kept in a temp dir until staging copies it.
+    tmp, rootfs = rootfs_entries(build_dir)
+    try:
+        entries += rootfs
+        manifest = build_manifest(version, source, build_dir, entries)
+        write_snapshot(snapshot, entries, manifest)
+    finally:
+        tmp.cleanup()
     ok, errors = verify_snapshot(snapshot)
     if not ok:
         die("snapshot failed verification: %s" % "; ".join(errors))
