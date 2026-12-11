@@ -65,12 +65,20 @@ def snapshot_name(version):
 
 
 def resolve_snapshot(dest, version):
-    """Accept a bare version or an already-prefixed dir name."""
+    """Accept a bare version, a prefixed dir name, or 'latest'."""
     for name in (version, snapshot_name(version)):
         path = dest / name
         if path.is_dir():
             return path
     return dest / snapshot_name(version)
+
+
+def snapshot_dir_name(dest, version):
+    """Actual on-disk dir name for a version (prefixed, or legacy bare)."""
+    for name in (snapshot_name(version), version):
+        if (dest / name).is_dir():
+            return name
+    return snapshot_name(version)
 
 
 def die(msg):
@@ -297,19 +305,45 @@ def read_current(dest):
         return None
 
 
+def update_latest(dest, version):
+    """Keep dist/TEST/latest pointing at the current snapshot.
+
+    Uses a symlink where permitted and a directory junction on Windows
+    (junctions need no privilege). A real directory named 'latest' is left
+    alone rather than destroyed.
+    """
+    name = snapshot_dir_name(dest, version)
+    if not (dest / name).is_dir():
+        return
+    link = dest / "latest"
+    is_junction = getattr(link, "is_junction", None)
+    if link.is_symlink() or (is_junction and is_junction()):
+        link.unlink()
+    elif link.exists():
+        return
+    try:
+        os.symlink(name, str(link), target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link),
+                        str((dest / name).resolve())], check=True)
+
+
 def set_current(dest, version):
     dest.mkdir(parents=True, exist_ok=True)
     data = {"env": "TEST", "version": version, "updated_at": now_iso()}
     tmp = dest / "current.json.tmp"
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(dest / "current.json"))
+    update_latest(dest, version)
 
 
 def list_versions(dest):
     if not dest.is_dir():
         return []
     return sorted(p.name for p in dest.iterdir()
-                  if p.is_dir() and not p.name.startswith("."))
+                  if p.is_dir() and not p.name.startswith(".") and p.name != "latest")
 
 
 def check(name, ok, detail=None):
@@ -379,6 +413,9 @@ def probe():
         set_current(dest, v1)
         expect("probe: current set", read_current(dest)["version"] == v1)
         expect("probe: list finds snapshot", snapshot_name(v1) in list_versions(dest))
+        latest = dest / "latest"
+        expect("probe: latest pointer created",
+               latest.is_symlink() or latest.exists())
 
         victim = snap / "rvvm_winhost_x86_64.exe"
         victim.write_bytes(b"corrupted\n")
