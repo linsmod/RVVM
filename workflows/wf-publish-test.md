@@ -82,6 +82,8 @@ for ($i=0; $i -lt 180; $i++) {
 - 快照默认不可覆盖：同名版本第二次发布会拒绝，除非 `--replace`。
 - 回滚只改 `current.json`，不删任何旧快照；`--list` 用 `*` 标出当前版本。
 - 发布后要独立跑一次 `--verify`，不要只看发布命令自己的输出。
+- **同步本地技能副本（必须）**：本次发布若改动了 `tools/supervisor/`（`us.py` / `supervisor.py` / `selftest.py` 的命令、API 或行为），先更新 `skills/userland-vm/SKILL.md`，再同步到本机用户技能目录：
+  `cp skills/userland-vm/SKILL.md "$USERPROFILE/.agents/skills/userland-vm/SKILL.md"`（Windows 下 `%USERPROFILE%\.agents\skills\userland-vm\SKILL.md`）。快照里的 skills/ 只服务发布出去的副本；本机 agent 实际加载的是 `~/.agents` 那份，两边必须一致。
 
 ## 退出条件
 
