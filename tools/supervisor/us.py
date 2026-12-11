@@ -21,6 +21,7 @@ never touches the database, never spawns a core itself. Standard library only.
     us volume stat <name> [PATH]
     us volume tail <name> [PATH] [-n N] [-f]
     us volume get <name> PATH [-o FILE]
+    us volume put <name> <local-file> [REMOTE-PATH]   upload a file into the volume
     us volume rm <name> [--yes]     delete one idle durable volume
     us prune [--yes]
     us health
@@ -246,6 +247,24 @@ def call_raw(path):
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             return r.read()
+    except urllib.error.HTTPError as e:
+        raise UsError(_error_text(e))
+    except urllib.error.URLError as e:
+        raise UsError("daemon unreachable at %s (%s)" % (url, e.reason))
+
+
+def put_raw(path, blob):
+    """PUT raw bytes (file upload); errors carry the daemon's code+hint."""
+    url = _base_url()
+    req = urllib.request.Request(url + path, data=blob, method="PUT")
+    req.add_header("Content-Type", "application/octet-stream")
+    token = token_value()
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            payload = r.read()
+            return r.status, (json.loads(payload) if payload else {})
     except urllib.error.HTTPError as e:
         raise UsError(_error_text(e))
     except urllib.error.URLError as e:
@@ -654,14 +673,37 @@ def cmd_volume_get(rest):
         sys.stdout.buffer.write(blob)
 
 
+def cmd_volume_put(rest):
+    p = argparse.ArgumentParser(prog="us volume put", add_help=False)
+    p.add_argument("name", help="volume name as shown by `us volumes`")
+    p.add_argument("local", help="host file to upload")
+    p.add_argument("remote", nargs="?",
+                   help="path inside the volume (default: the file's name)")
+    a = p.parse_args(rest)
+    remote = a.remote or os.path.basename(a.local)
+    try:
+        with open(a.local, "rb") as f:
+            blob = f.read()
+    except OSError as e:
+        die("cannot read %s: %s" % (a.local, e))
+    try:
+        _, data = put_raw(volume_api(
+            a.name, "/fs/file?" + urllib.parse.urlencode({"path": remote})),
+            blob)
+    except UsError as e:
+        die(str(e))
+    print("wrote %s -> %s (%d bytes)" % (a.local, remote, data.get("size", len(blob))))
+
+
 VOLUME_COMMANDS = {"rm": cmd_volume_rm, "ls": cmd_volume_ls,
                    "cat": cmd_volume_cat, "stat": cmd_volume_stat,
-                   "tail": cmd_volume_tail, "get": cmd_volume_get}
+                   "tail": cmd_volume_tail, "get": cmd_volume_get,
+                   "put": cmd_volume_put}
 
 
 def cmd_volume(rest):
     if not rest or rest[0] in ("-h", "--help"):
-        print("usage: us volume ls|cat|stat|tail|get|rm ...")
+        print("usage: us volume ls|cat|stat|tail|get|put|rm ...")
         return
     action, args = rest[0], rest[1:]
     fn = VOLUME_COMMANDS.get(action)

@@ -180,6 +180,39 @@ def check_volume_browser(token, daemon_port, ref, dname, fails):
                    no_host_paths(stat),
                    "volume-scoped responses carry no host paths")
 
+    # The write half: PUT ships raw bytes, the same read API sees them back.
+    # Clients deploy into volumes without ever learning a host path.
+    put_url = ("http://127.0.0.1:%d/api/volumes/%s/fs/file?%s"
+               % (daemon_port, dname,
+                  urllib.parse.urlencode({"path": "probe-put"})))
+    put_req = urllib.request.Request(put_url, data=b"put-bytes",
+                                     method="PUT")
+    put_req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(put_req, timeout=30) as r:
+            json.loads(r.read() or b"{}")
+        code, back = api(token, "GET",
+                         "/api/volumes/%s/fs/file?path=probe-put" % dname,
+                         port=daemon_port)
+        fails += check(code == 200 and back.get("text") == "put-bytes",
+                       "volume PUT writes and reads back (got %s %s)"
+                       % (code, back))
+    except urllib.error.HTTPError as e:
+        fails += check(False, "volume PUT accepted (got %s)" % e.code)
+    bad_put = urllib.request.Request(
+        "http://127.0.0.1:%d/api/volumes/%s/fs/file?%s"
+        % (daemon_port, dname,
+           urllib.parse.urlencode({"path": "../escape"})),
+        data=b"x", method="PUT")
+    bad_put.add_header("Authorization", "Bearer " + token)
+    try:
+        urllib.request.urlopen(bad_put, timeout=30)
+        fails += check(False, "volume PUT rejects ../escape")
+    except urllib.error.HTTPError as e:
+        fails += check(e.code == 400,
+                       "volume PUT rejects ../escape with 400 (got %s)"
+                       % e.code)
+
 
 def read_sse(token, daemon_port, path, want, timeout=10):
     """Collect SSE events until want(events), the server closes, or timeout."""

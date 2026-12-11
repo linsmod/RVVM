@@ -1336,6 +1336,22 @@ class Supervisor:
         with open(target, "rb") as f:
             return os.path.basename(target), f.read()
 
+    def fs_write_at(self, base, rel, blob):
+        """Write blob at rel inside the volume, creating parents. This is the
+        write half of the volume API: clients deploy files without ever
+        learning the host path (which is also what a remote daemon needs -
+        there is no shared filesystem to write through)."""
+        target = self.volume_path(base, rel)
+        if os.path.isdir(target):
+            raise ApiError(400, "path is a directory")
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        tmp = target + ".tmp-%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(blob)
+        os.replace(tmp, target)
+        return {"path": rel, "size": len(blob)}
+
     def prune(self, yes=False):
         """Remove what no instance record refers to.
 
@@ -1763,6 +1779,10 @@ def make_handler(sup, token):
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
             return json.loads(self.rfile.read(n) or b"{}")
+
+        def _raw_body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n else b""
 
         def _send_bytes(self, name, blob):
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "file"
@@ -2195,6 +2215,32 @@ def make_handler(sup, token):
                         urllib.parse.unquote(parts[2]), yes))
                 return self._send(404, error_payload(
                 404, "not found", hint="用 us list 查看可用的 name/uuid"))
+            except (ValueError, IndexError):
+                return self._send(400, error_payload(
+                400, "bad request", hint="检查参数；us --help 查看用法"))
+            except ApiError as e:
+                return self._send(e.status, e.body())
+
+        def do_PUT(self):
+            if not self._authed():
+                return self._send(401, error_payload(
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+            parsed = urllib.parse.urlparse(self.path)
+            parts = parsed.path.strip("/").split("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                if len(parts) == 5 and parts[:2] == ["api", "volumes"] \
+                        and parts[3] == "fs" and parts[4] == "file":
+                    # Raw body, not JSON: the point of this endpoint is
+                    # shipping binary payloads (deploy a built binary, a web
+                    # dist tree) without the client ever naming a host path.
+                    base = sup.volume_dir_by_name(
+                        urllib.parse.unquote(parts[2]))
+                    rel = qs.get("path", [""])[0]
+                    return self._send(200, sup.fs_write_at(
+                        base, rel, self._raw_body()))
+                return self._send(404, error_payload(
+                404, "not found", hint="PUT /api/volumes/<name>/fs/file?path=..."))
             except (ValueError, IndexError):
                 return self._send(400, error_payload(
                 400, "bad request", hint="检查参数；us --help 查看用法"))

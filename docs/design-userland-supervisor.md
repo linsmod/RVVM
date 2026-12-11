@@ -153,6 +153,7 @@ WAL 仍不可用（`mmap(MAP_SHARED)` 返回 `ENODEV`），库请用 `journal_mo
 | GET | `/api/doctor` | 只读体检：release 树、数据根可写、failed/crashed/orphan/未命名实例；不返绝对路径或 token |
 | GET | `/api/instances/{ref}/fs?path=...` | 只读列目录，范围限该实例的数据卷；拒绝绝对路径与 `..` |
 | GET | `/api/instances/{ref}/fs/file?path=...` | 只读文件预览（64 KiB）；`&raw=1` 下载原文件（8 MiB 上限） |
+| PUT | `/api/volumes/{name}/fs/file?path=...` | 原始 body 写文件进数据卷（自动建父目录，原子替换）；客户端部署文件不需要知道宿主路径，云上 daemon 同样可用 |
 | GET | `/ws/{ref}` | **v2 交互终端**：stdlib 最小 RFC6455 握手后，字节泵桥到 `ssh -tt -i <daemon密钥> -p N` |
 | GET | `/`、`/app.js`、`/style.css`、`/vendor/*` | web UI（结构 + 样式 + 逻辑三文件 + xterm.js vendor，免构建链） |
 
