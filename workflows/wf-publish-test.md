@@ -27,7 +27,7 @@
 | 默认构建树 | `release.windows.x86_64` |
 | 发布根 | `dist/TEST/`（已被 `.gitignore` 忽略） |
 | 快照目录名 | `dist/TEST/userland_vm-<version>/`（`current.json` 仍存裸 version；`--verify`/`--rollback` 两种写法都接受） |
-| latest 指针 | `dist/TEST/latest` → 当前快照（symlink，Windows 无权限时退化为 junction）；publish/rollback 时自动刷新，`--verify latest` 可用 |
+| latest 指针 | `dist/TEST/latest` → 当前快照（symlink，Windows 无权限时退化为 junction）；publish/rollback 时自动刷新，`--verify latest` 可用。**脏树快照不移动 latest**（`git_dirty` 时告警，`current.json` 照常更新） |
 | qcmd CLI | `C:\Users\linswin\.local\bin\qcmd.cmd` |
 | 托盘执行日志 | `%APPDATA%\quickcmd\logs\exec-*.log` |
 

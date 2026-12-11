@@ -330,13 +330,22 @@ def update_latest(dest, version):
                         str((dest / name).resolve())], check=True)
 
 
-def set_current(dest, version):
+def snapshot_is_dirty(snapshot):
+    try:
+        manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return False
+    return bool(manifest.get("git_dirty"))
+
+
+def set_current(dest, version, move_latest=True):
     dest.mkdir(parents=True, exist_ok=True)
     data = {"env": "TEST", "version": version, "updated_at": now_iso()}
     tmp = dest / "current.json.tmp"
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(dest / "current.json"))
-    update_latest(dest, version)
+    if move_latest:
+        update_latest(dest, version)
 
 
 def list_versions(dest):
@@ -433,6 +442,11 @@ def probe():
         set_current(dest, v1)
         expect("probe: rollback works", read_current(dest)["version"] == v1)
 
+        latest_before = os.path.realpath(str(dest / "latest"))
+        set_current(dest, "v0.0-probe-dirty", move_latest=False)
+        expect("probe: skipped latest move keeps pointer",
+               os.path.realpath(str(dest / "latest")) == latest_before)
+
     print("probe: %d failure(s)" % failures)
     return 0 if failures == 0 else 1
 
@@ -461,7 +475,11 @@ def publish(args):
     ok, errors = verify_snapshot(snapshot)
     if not ok:
         die("snapshot failed verification: %s" % "; ".join(errors))
-    set_current(dest, version)
+    dirty = bool(manifest.get("git_dirty"))
+    set_current(dest, version, move_latest=not dirty)
+    if dirty:
+        print("[PUBLISH] warning: git tree dirty; current.json updated but "
+              "latest left pointing at the previous snapshot")
 
     total = sum(item["size"] for item in manifest["files"])
     print("[PUBLISH] env=TEST version=%s files=%d bytes=%d" %
@@ -513,7 +531,11 @@ def main():
         if not snapshot.is_dir():
             die("snapshot not found: %s" % snapshot)
         version = snapshot.name[len(SNAPSHOT_PREFIX):] if snapshot.name.startswith(SNAPSHOT_PREFIX) else snapshot.name
-        set_current(dest, version)
+        dirty = snapshot_is_dirty(snapshot)
+        set_current(dest, version, move_latest=not dirty)
+        if dirty:
+            print("[PUBLISH] warning: target snapshot %s is dirty; "
+                  "latest left pointing at the previous snapshot" % snapshot.name)
         print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", version))
         return 0
 
