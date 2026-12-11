@@ -217,8 +217,10 @@ def _resolve_link(name, linkname, members, hardlink):
 
 
 def extract_layer(tar_path, dest):
-    """Extract one bundle layer into dest. Symlinks are written as regular
-    files containing their target's bytes."""
+    """Extract one bundle layer into dest. Returns (link, target) pairs for
+    archive links materialized as hardlinks - the caller re-creates them in
+    the snapshot so the ~335 busybox applet links do not become 335 copies."""
+    hardlinks = []
     with tarfile.open(str(tar_path), "r:gz") as tar:
         members = {}
         order = []
@@ -246,6 +248,20 @@ def extract_layer(tar_path, dest):
                 links.append((name, m))
         for name, m in links:
             target = _resolve_link(name, m.linkname, members, m.islnk())
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # The C extractor materializes archive links as hardlinks where
+            # the filesystem allows it (a minirootfs has ~335 applet links to
+            # busybox; copying each would waste hundreds of MB). Same volume
+            # here, so os.link works; anything else falls back to a copy.
+            target_path = dest / target
+            if target_path.is_file():
+                try:
+                    os.link(str(target_path), str(path))
+                    hardlinks.append((name, target))
+                    continue
+                except OSError:
+                    pass
             payload = payloads.get(target)
             if payload is None:
                 tm = members.get(target)
@@ -254,9 +270,8 @@ def extract_layer(tar_path, dest):
                     payload = f.read() if f else b""
             if payload is None:
                 continue
-            path = dest / name
-            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(payload)
+    return hardlinks
 
 
 def install_vapp(app_id, blob, app_root, data_root):
@@ -319,9 +334,9 @@ def materialize_rootfs(bundle_dir, dest):
     rootfs_tar = bundle_dir / "rootfs.tar.gz"
     system_tar = bundle_dir / "system.tar.gz"
     apps_tar = bundle_dir / "apps.tar.gz"
-    extract_layer(rootfs_tar, dest)
+    links = extract_layer(rootfs_tar, dest)
     if system_tar.is_file():
-        extract_layer(system_tar, dest)
+        links += extract_layer(system_tar, dest)
         write_bundle_stamp(dest, "system", system_tar)
     if apps_tar.is_file():
         provision_apps(apps_tar, dest)
@@ -333,21 +348,24 @@ def materialize_rootfs(bundle_dir, dest):
         (dest / "etc").mkdir(parents=True, exist_ok=True)
         (dest / "etc" / "inittab").write_text(BUNDLE_INITTAB, encoding="utf-8")
     write_bundle_stamp(dest, "install", rootfs_tar)
+    return links
 
 
 def rootfs_entries(build_dir):
     """Materialize the default rootfs into a temp dir and return it as
-    (rel, src) entries under runtime/rootfs/. Caller keeps the temp dir
-    alive until staging is done."""
+    (tmp, entries, hardlinks): entries are (rel, src) under runtime/rootfs/,
+    hardlinks are (rel, target_rel) pairs to recreate with os.link at stage
+    time. Caller keeps the temp dir alive until staging is done."""
     tmp = tempfile.TemporaryDirectory(prefix="rvvm-rootfs-")
     root = Path(tmp.name) / "rootfs"
-    materialize_rootfs(build_dir / "bundle", root)
+    links = materialize_rootfs(build_dir / "bundle", root)
+    prefix = "runtime/rootfs/"
     entries = []
     for path in sorted(root.rglob("*")):
         if path.is_file():
-            entries.append(("runtime/rootfs/" +
-                            path.relative_to(root).as_posix(), path))
-    return tmp, entries
+            entries.append((prefix + path.relative_to(root).as_posix(), path))
+    hardlinks = [(prefix + link, prefix + target) for link, target in links]
+    return tmp, entries, hardlinks
 
 
 def collect_entries(build_dir):
@@ -420,16 +438,26 @@ def build_manifest(version, version_source, build_dir, entries):
     }
 
 
-def stage(snapshot, entries):
+def stage(snapshot, entries, hardlinks=None):
+    link_targets = dict(hardlinks or [])
     for rel, src in entries:
+        if rel in link_targets:
+            continue
         dst = snapshot / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(src), str(dst))
+    for rel, target in link_targets.items():
+        dst = snapshot / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(str(snapshot / target), str(dst))
+        except OSError:
+            shutil.copy2(str(snapshot / target), str(dst))
 
 
-def write_snapshot(snapshot, entries, manifest):
+def write_snapshot(snapshot, entries, manifest, hardlinks=None):
     snapshot.mkdir(parents=True, exist_ok=True)
-    stage(snapshot, entries)
+    stage(snapshot, entries, hardlinks)
     (snapshot / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (snapshot / "SHA256SUMS").write_text(
@@ -668,11 +696,11 @@ def publish(args):
 
     # The default rootfs rvvm_user boots from: materialized from this
     # snapshot's own bundle, kept in a temp dir until staging copies it.
-    tmp, rootfs = rootfs_entries(build_dir)
+    tmp, rootfs, rootfs_links = rootfs_entries(build_dir)
     try:
         entries += rootfs
         manifest = build_manifest(version, source, build_dir, entries)
-        write_snapshot(snapshot, entries, manifest)
+        write_snapshot(snapshot, entries, manifest, rootfs_links)
     finally:
         tmp.cleanup()
     ok, errors = verify_snapshot(snapshot)
