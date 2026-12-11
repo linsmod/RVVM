@@ -92,3 +92,4 @@ for ($i=0; $i -lt 180; $i++) {
 - 自动版本 `v0.7-git-g17db0db`：218 个发布文件、45,483,728 字节；快照目录含 220 个文件（多 `manifest.json` 与 `SHA256SUMS`）共 45,544,850 字节。
 - 第二个版本 `v0.7-test1` 发布成功，`--list` 显示两版，`--rollback` 后 current 正确回指。
 - 改进建议：目前默认路径是 Win32-only；若要加 APK/SDK，建议新增 `--profile` 而不是把本脚本变成第二种全平台构建器。
+- 2026-12-11 再发布：`--env LDFLAGS=-lz` 可绕开本机 zlib pkg-config 缺失，完整构建 + 快照 41.2 s；`v0.7-git-g24f6354` 233 files / 46,223,341 bytes，独立 `--verify` PASS。发布脚本已把 `tools/supervisor/` 纳入白名单，否则 supervisor 的修复不会随 TEST 快照交付。

@@ -70,3 +70,4 @@
 - [x] 文档、索引、提交
 - [x] 临时字段防呆与 selftest 判据
 - [x] publish-TEST 纳入 tools/supervisor
+- [x] TEST 已发布：`v0.7-git-g24f6354`（`dist/TEST/current.json` 指向它，独立 verify PASS）
