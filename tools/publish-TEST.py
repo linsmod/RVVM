@@ -3,7 +3,7 @@
 
 This is the release half of the pipeline. build_virtpass.ps1 compiles and leaves
 artifacts in a mutable release tree; this script turns them into an immutable
-snapshot under dist/TEST/<version>/, records what is in it, verifies it, and
+snapshot under dist/TEST/userland_vm-<version>/, records what is in it, verifies it, and
 moves a small current.json pointer. A rollback only moves that pointer back.
 The snapshot also carries tools/supervisor/ (daemon, CLI and web): a host
 binary alone would not deliver supervisor fixes to the customer.
@@ -54,6 +54,23 @@ DEFAULT_BUILD_DIR = "release.windows.x86_64"
 BUNDLE_NAMES = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
 HOST_PREFIXES = ("rvvm_", "vp_")
 EXE_SUFFIXES = {".exe", ""}
+SNAPSHOT_PREFIX = "userland_vm-"
+
+
+def snapshot_name(version):
+    """Directory name for a version; current.json keeps the bare version."""
+    if version.startswith(SNAPSHOT_PREFIX):
+        return version
+    return SNAPSHOT_PREFIX + version
+
+
+def resolve_snapshot(dest, version):
+    """Accept a bare version or an already-prefixed dir name."""
+    for name in (version, snapshot_name(version)):
+        path = dest / name
+        if path.is_dir():
+            return path
+    return dest / snapshot_name(version)
 
 
 def die(msg):
@@ -355,13 +372,13 @@ def probe():
                any(r.startswith("skills/") for r in rels) == has_skill)
 
         v1 = "v0.0-probe"
-        snap = dest / v1
+        snap = dest / snapshot_name(v1)
         write_snapshot(snap, entries, build_manifest(v1, "override", src, entries))
         ok, errors = verify_snapshot(snap)
         expect("probe: fresh snapshot verifies", ok, errors)
         set_current(dest, v1)
         expect("probe: current set", read_current(dest)["version"] == v1)
-        expect("probe: list finds snapshot", v1 in list_versions(dest))
+        expect("probe: list finds snapshot", snapshot_name(v1) in list_versions(dest))
 
         victim = snap / "rvvm_winhost_x86_64.exe"
         victim.write_bytes(b"corrupted\n")
@@ -372,7 +389,7 @@ def probe():
         expect("probe: restored snapshot verifies", ok, errors)
 
         v2 = "v0.0-probe-2"
-        snap2 = dest / v2
+        snap2 = dest / snapshot_name(v2)
         write_snapshot(snap2, entries, build_manifest(v2, "override", src, entries))
         set_current(dest, v2)
         expect("probe: current advanced", read_current(dest)["version"] == v2)
@@ -396,7 +413,7 @@ def publish(args):
     build_dir = resolve_build_dir(args.build_dir)
     entries = collect_entries(build_dir)
     dest = Path(args.dest)
-    snapshot = dest / version
+    snapshot = dest / snapshot_name(version)
     if snapshot.exists() and not args.replace:
         die("snapshot already exists: %s (pass --replace to overwrite)" % snapshot)
     if snapshot.exists():
@@ -441,12 +458,13 @@ def main():
         current = read_current(dest)
         active = current.get("version") if current else "(none)"
         print("current: %s" % active)
-        for version in list_versions(dest):
-            print("%s %s" % ("*" if version == active else " ", version))
+        active_names = {active, snapshot_name(active)} if active != "(none)" else set()
+        for name in list_versions(dest):
+            print("%s %s" % ("*" if name in active_names else " ", name))
         return 0
 
     if args.verify:
-        snapshot = dest / args.verify
+        snapshot = resolve_snapshot(dest, args.verify)
         if not snapshot.is_dir():
             die("snapshot not found: %s" % snapshot)
         ok, errors = verify_snapshot(snapshot)
@@ -454,10 +472,12 @@ def main():
         return 0 if ok else 1
 
     if args.rollback:
-        if not (dest / args.rollback).is_dir():
-            die("snapshot not found: %s" % (dest / args.rollback))
-        set_current(dest, args.rollback)
-        print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", args.rollback))
+        snapshot = resolve_snapshot(dest, args.rollback)
+        if not snapshot.is_dir():
+            die("snapshot not found: %s" % snapshot)
+        version = snapshot.name[len(SNAPSHOT_PREFIX):] if snapshot.name.startswith(SNAPSHOT_PREFIX) else snapshot.name
+        set_current(dest, version)
+        print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", version))
         return 0
 
     return publish(args)

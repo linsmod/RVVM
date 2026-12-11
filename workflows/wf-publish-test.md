@@ -26,7 +26,7 @@
 | 发布脚本 | `tools/publish-TEST.py` |
 | 默认构建树 | `release.windows.x86_64` |
 | 发布根 | `dist/TEST/`（已被 `.gitignore` 忽略） |
-| 当前指针 | `dist/TEST/current.json` |
+| 快照目录名 | `dist/TEST/userland_vm-<version>/`（`current.json` 仍存裸 version；`--verify`/`--rollback` 两种写法都接受） |
 | qcmd CLI | `C:\Users\linswin\.local\bin\qcmd.cmd` |
 | 托盘执行日志 | `%APPDATA%\quickcmd\logs\exec-*.log` |
 
