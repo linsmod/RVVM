@@ -13,12 +13,14 @@ Usage:
 
 import argparse
 import concurrent.futures
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -212,6 +214,105 @@ def check_volume_browser(token, daemon_port, ref, dname, fails):
         fails += check(e.code == 400,
                        "volume PUT rejects ../escape with 400 (got %s)"
                        % e.code)
+
+    # Batch write: one archive request deploys a whole tree under ?path=.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for arc, data in (("pkg/a.txt", b"alpha"),
+                          ("pkg/sub/b.bin", b"\x00\x01\x02")):
+            info = tarfile.TarInfo(arc)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    arc_req = urllib.request.Request(
+        "http://127.0.0.1:%d/api/volumes/%s/fs/archive?%s"
+        % (daemon_port, dname,
+           urllib.parse.urlencode({"path": "deploy"})),
+        data=buf.getvalue(), method="PUT")
+    arc_req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(arc_req, timeout=30) as r:
+            arc_data = json.loads(r.read() or b"{}")
+        code, afile = api(token, "GET",
+                          "/api/volumes/%s/fs/file?path=deploy/pkg/a.txt"
+                          % dname, port=daemon_port)
+        fails += check(code == 200 and arc_data.get("files") == 2 and
+                       afile.get("text") == "alpha",
+                       "volume archive PUT unpacks a tree (got %s %s %s)"
+                       % (code, arc_data, afile))
+    except urllib.error.HTTPError as e:
+        fails += check(False, "volume archive PUT accepted (got %s)" % e.code)
+
+    # Member names are all validated before the first write: an archive whose
+    # second member escapes must leave nothing behind, not even the first.
+    evil = io.BytesIO()
+    with tarfile.open(fileobj=evil, mode="w:gz") as tf:
+        for arc, data in (("ok.txt", b"fine"), ("../evil.txt", b"evil")):
+            info = tarfile.TarInfo(arc)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    evil_req = urllib.request.Request(
+        "http://127.0.0.1:%d/api/volumes/%s/fs/archive?%s"
+        % (daemon_port, dname,
+           urllib.parse.urlencode({"path": "deploy2"})),
+        data=evil.getvalue(), method="PUT")
+    evil_req.add_header("Authorization", "Bearer " + token)
+    try:
+        urllib.request.urlopen(evil_req, timeout=30)
+        fails += check(False, "volume archive rejects a ../ member")
+    except urllib.error.HTTPError as e:
+        code, esc = api(token, "GET",
+                        "/api/volumes/%s/fs/file?path=deploy2/ok.txt" % dname,
+                        port=daemon_port)
+        fails += check(e.code == 400 and code == 404,
+                       "volume archive rejects ../ member whole "
+                       "(got %s, ok.txt %s)" % (e.code, code))
+
+    # File-level delete: deploy cleanup without touching the whole volume.
+    code, _ = api(token, "DELETE",
+                  "/api/volumes/%s/fs/file?path=probe-put" % dname,
+                  port=daemon_port)
+    fails += check(code == 200,
+                   "volume file DELETE removes probe-put (got %s)" % code)
+    code, _ = api(token, "GET",
+                  "/api/volumes/%s/fs/file?path=probe-put" % dname,
+                  port=daemon_port)
+    fails += check(code == 404,
+                   "deleted file reads back 404 (got %s)" % code)
+    code, _ = api(token, "DELETE",
+                  "/api/volumes/%s/fs/file?path=" % dname,
+                  port=daemon_port)
+    fails += check(code == 400,
+                   "volume file DELETE refuses the volume root (got %s)"
+                   % code)
+
+    # The CLI half: `us volume put -r` packs a directory, `volume delete`
+    # removes one file - no host paths cross the wire either way.
+    cli_dir = tempfile.mkdtemp(prefix="us-put-")
+    try:
+        with open(os.path.join(cli_dir, "tool.bin"), "wb") as f:
+            f.write(b"cli-archive")
+        cli = subprocess.run(
+            [sys.executable, os.path.join(HERE, "us.py"),
+             "--url", "http://127.0.0.1:%d" % daemon_port, "--token", token,
+             "volume", "put", dname, cli_dir, "cli-out", "-r"],
+            capture_output=True, text=True)
+        code, cfile = api(token, "GET",
+                          "/api/volumes/%s/fs/file?path=cli-out/tool.bin"
+                          % dname, port=daemon_port)
+        fails += check(cli.returncode == 0 and code == 200 and
+                       cfile.get("text") == "cli-archive",
+                       "us volume put -r ships a directory (rc=%s got %s %s)"
+                       % (cli.returncode, code, cfile))
+        cli = subprocess.run(
+            [sys.executable, os.path.join(HERE, "us.py"),
+             "--url", "http://127.0.0.1:%d" % daemon_port, "--token", token,
+             "volume", "delete", dname, "cli-out/tool.bin"],
+            capture_output=True, text=True)
+        fails += check(cli.returncode == 0,
+                       "us volume delete removes a file (rc=%s %r)"
+                       % (cli.returncode, cli.stdout.strip()))
+    finally:
+        shutil.rmtree(cli_dir, ignore_errors=True)
 
 
 def read_sse(token, daemon_port, path, want, timeout=10):

@@ -154,6 +154,8 @@ WAL 仍不可用（`mmap(MAP_SHARED)` 返回 `ENODEV`），库请用 `journal_mo
 | GET | `/api/instances/{ref}/fs?path=...` | 只读列目录，范围限该实例的数据卷；拒绝绝对路径与 `..` |
 | GET | `/api/instances/{ref}/fs/file?path=...` | 只读文件预览（64 KiB）；`&raw=1` 下载原文件（8 MiB 上限） |
 | PUT | `/api/volumes/{name}/fs/file?path=...` | 原始 body 写文件进数据卷（自动建父目录，原子替换）；客户端部署文件不需要知道宿主路径，云上 daemon 同样可用 |
+| PUT | `/api/volumes/{name}/fs/archive?path=...` | 原始 body 为 tar/zip 包，整树解到 `path` 下（批量部署一次请求）；成员名先全部校验再写，链接/设备跳过；包 256 MiB、解压总量 4 GiB 上限 |
+| DELETE | `/api/volumes/{name}/fs/file?path=...` | 删卷内单个文件、符号链接或空目录；拒绝卷根与非空目录（409） |
 | GET | `/ws/{ref}` | **v2 交互终端**：stdlib 最小 RFC6455 握手后，字节泵桥到 `ssh -tt -i <daemon密钥> -p N` |
 | GET | `/`、`/app.js`、`/style.css`、`/vendor/*` | web UI（结构 + 样式 + 逻辑三文件 + xterm.js vendor，免构建链） |
 

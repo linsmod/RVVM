@@ -21,8 +21,9 @@ never touches the database, never spawns a core itself. Standard library only.
     us volume stat <name> [PATH]
     us volume tail <name> [PATH] [-n N] [-f]
     us volume get <name> PATH [-o FILE]
-    us volume put <name> <local-file> [REMOTE-PATH]   upload a file into the volume
+    us volume put <name> <local-file|DIR> [REMOTE-PATH] [-r]   upload into the volume (-r packs a dir as tar.gz)
     us volume rm <name> [--yes]     delete one idle durable volume
+    us volume delete <name> PATH    delete one file (or empty dir) in a volume
     us prune [--yes]
     us health
     us doctor                      只读体检：连接、token、release、数据根、实例状态
@@ -42,10 +43,12 @@ not an authentication boundary (a guest shares the host's network stack).
 """
 
 import argparse
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -673,37 +676,75 @@ def cmd_volume_get(rest):
         sys.stdout.buffer.write(blob)
 
 
+def pack_dir(local):
+    """tar.gz a directory for PUT /fs/archive; member names are relative to
+    local with forward slashes, matching what the daemon extracts."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for root, dirs, files in os.walk(local):
+            dirs.sort()
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                if not os.path.isfile(full) or os.path.islink(full):
+                    continue
+                arc = os.path.relpath(full, local).replace(os.sep, "/")
+                tf.add(full, arcname=arc, recursive=False)
+    return buf.getvalue()
+
+
 def cmd_volume_put(rest):
     p = argparse.ArgumentParser(prog="us volume put", add_help=False)
     p.add_argument("name", help="volume name as shown by `us volumes`")
-    p.add_argument("local", help="host file to upload")
+    p.add_argument("local", help="host file or directory to upload")
     p.add_argument("remote", nargs="?",
                    help="path inside the volume (default: the file's name)")
+    p.add_argument("-r", "--recursive", action="store_true",
+                   help="pack a directory as tar.gz and upload it in one request")
     a = p.parse_args(rest)
-    remote = a.remote or os.path.basename(a.local)
+    remote = a.remote or os.path.basename(os.path.normpath(a.local))
+    if os.path.isdir(a.local):
+        if not a.recursive:
+            die("%s is a directory; pass -r to upload it as an archive" % a.local)
+        blob = pack_dir(a.local)
+        suffix = "/fs/archive?" + urllib.parse.urlencode({"path": remote})
+    else:
+        try:
+            with open(a.local, "rb") as f:
+                blob = f.read()
+        except OSError as e:
+            die("cannot read %s: %s" % (a.local, e))
+        suffix = "/fs/file?" + urllib.parse.urlencode({"path": remote})
     try:
-        with open(a.local, "rb") as f:
-            blob = f.read()
-    except OSError as e:
-        die("cannot read %s: %s" % (a.local, e))
-    try:
-        _, data = put_raw(volume_api(
-            a.name, "/fs/file?" + urllib.parse.urlencode({"path": remote})),
-            blob)
+        _, data = put_raw(volume_api(a.name, suffix), blob)
     except UsError as e:
         die(str(e))
-    print("wrote %s -> %s (%d bytes)" % (a.local, remote, data.get("size", len(blob))))
+    if os.path.isdir(a.local):
+        print("wrote %s -> %s (%d files, %d bytes)"
+              % (a.local, remote, data.get("files", 0), data.get("bytes", 0)))
+    else:
+        print("wrote %s -> %s (%d bytes)"
+              % (a.local, remote, data.get("size", len(blob))))
+
+
+def cmd_volume_delete(rest):
+    p = argparse.ArgumentParser(prog="us volume delete", add_help=False)
+    p.add_argument("name", help="volume name as shown by `us volumes`")
+    p.add_argument("path", help="file (or empty directory) inside the volume")
+    a = p.parse_args(rest)
+    _, data = call("DELETE", volume_api(
+        a.name, "/fs/file?" + urllib.parse.urlencode({"path": a.path})))
+    print("deleted %s" % data.get("path", a.path))
 
 
 VOLUME_COMMANDS = {"rm": cmd_volume_rm, "ls": cmd_volume_ls,
                    "cat": cmd_volume_cat, "stat": cmd_volume_stat,
                    "tail": cmd_volume_tail, "get": cmd_volume_get,
-                   "put": cmd_volume_put}
+                   "put": cmd_volume_put, "delete": cmd_volume_delete}
 
 
 def cmd_volume(rest):
     if not rest or rest[0] in ("-h", "--help"):
-        print("usage: us volume ls|cat|stat|tail|get|put|rm ...")
+        print("usage: us volume ls|cat|stat|tail|get|put|delete|rm ...")
         return
     action, args = rest[0], rest[1:]
     fn = VOLUME_COMMANDS.get(action)

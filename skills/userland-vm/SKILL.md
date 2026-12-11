@@ -53,6 +53,8 @@ python tools/supervisor/us.py volume ls <卷名>         # 按卷浏览（记录
 python tools/supervisor/us.py volume tail <卷名> run.log -f
 python tools/supervisor/us.py volume get <卷名> <路径> -o out.bin
 python tools/supervisor/us.py volume put <卷名> <本地文件> [远端路径]  # 写入卷（远端路径缺省=本地文件名）
+python tools/supervisor/us.py volume put <卷名> <本地目录> [远端路径] -r  # 整目录打成 tar.gz 一次传完
+python tools/supervisor/us.py volume delete <卷名> <路径>           # 删卷内单个文件/空目录
 ```
 
 - 名字格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；它同时是 guest 的
@@ -71,7 +73,10 @@ API 等价入口（要别的语言/脚本时）：`GET /api/health`、`/api/inst
 `POST /api/instances`、`POST /api/instances/<name|uuid>/exec`。
 卷级入口（实例记录不存在也可用）：`GET /api/volumes/<卷名>/fs|stat|tail`、
 `GET /api/volumes/<卷名>/fs/file?path=&offset=&limit=&raw=1`、
-`PUT /api/volumes/<卷名>/fs/file?path=`（body=原始字节，写文件/部署用）、
+`PUT /api/volumes/<卷名>/fs/file?path=`（body=原始字节，单文件）、
+`PUT /api/volumes/<卷名>/fs/archive?path=`（body=tar/zip 包，整树解到 path 下，
+成员名先全部校验再写，链接/设备跳过）、
+`DELETE /api/volumes/<卷名>/fs/file?path=`（单文件/空目录；拒绝卷根）、
 `DELETE /api/volumes/<卷名>?yes=1`。`tail` 的 `follow=1` 是 SSE，游标是字节
 `offset`，断线/超时后带上次 `offset` 重连，不要自己算行号。
 **所有 API/WS 都要带 token**：HTTP `Authorization: Bearer <token>`，WS `?token=<token>`。

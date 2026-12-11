@@ -19,6 +19,7 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -29,12 +30,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DAEMON_VERSION = "0.3.0"
@@ -47,6 +50,9 @@ EXEC_TIMEOUT_S = 60
 FS_READ_LIMIT = 65536      # inline preview cap; use raw=1 for the whole file
 FS_RAW_LIMIT = 8 * 1024 * 1024
 FS_STREAM_LIMIT = 1024 * 1024   # cap for one cursor/stream read request
+ARCHIVE_LIMIT = 256 * 1024 * 1024        # compressed upload cap for /fs/archive
+ARCHIVE_MAX_MEMBERS = 65536              # member-count cap, same endpoint
+ARCHIVE_MAX_EXTRACTED = 4 * 1024**3      # sum of uncompressed member sizes
 TAIL_WINDOW = 64 * 1024         # first window when collecting the last N lines
 TAIL_WINDOW_MAX = 16 * 1024 * 1024  # ceiling: a huge -n returns what fits
 STREAM_MAX = 16                 # concurrent log streams per daemon
@@ -1352,6 +1358,125 @@ class Supervisor:
         os.replace(tmp, target)
         return {"path": rel, "size": len(blob)}
 
+    def fs_delete_at(self, base, rel):
+        """Remove one file, symlink, or empty directory inside the volume.
+        Deploy cleanup is the use case; whole-volume removal stays on
+        DELETE /api/volumes/<name>."""
+        target = self.volume_path(base, rel)
+        if os.path.realpath(target) == os.path.realpath(base):
+            raise ApiError(400, "refusing to remove the volume root")
+        try:
+            st = os.lstat(target)
+        except OSError:
+            raise ApiError(404, "not found")
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            try:
+                os.rmdir(target)
+            except OSError:
+                raise ApiError(409, "directory is not empty")
+        else:
+            os.remove(target)
+        return {"path": rel, "deleted": True}
+
+    @staticmethod
+    def _archive_dest(base, rel, name):
+        """Map one archive member name to a host path inside the volume, or
+        None for entries that carry no file ('.', './', dir markers). Member
+        names are normalized first: archives written on Windows may use '\\',
+        and every resulting path still goes through volume_path's checks."""
+        name = name.replace("\\", "/")
+        while name.startswith("./"):
+            name = name[2:]
+        name = name.rstrip("/")
+        if not name:
+            return None
+        dest_rel = (rel + "/" + name) if rel else name
+        target = Supervisor.volume_path(base, dest_rel)
+        if os.path.realpath(target) == os.path.realpath(base):
+            return None
+        return target
+
+    @staticmethod
+    def _archive_write(target, src):
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        tmp = target + ".tmp-%d" % os.getpid()
+        with open(tmp, "wb") as out:
+            shutil.copyfileobj(src, out, 1024 * 1024)
+        os.replace(tmp, target)
+
+    def fs_unpack_at(self, base, rel, blob):
+        """Extract a .tar[.gz|.bz2|.xz] or .zip upload into rel inside the
+        volume - the batch half of the write API, so a client ships a whole
+        deploy tree in one request instead of one PUT per file.
+
+        Every member name is validated before the first write, so a hostile
+        archive is rejected whole rather than half-applied. Only regular
+        files land on disk; links and devices are skipped and counted."""
+        dest = self.volume_path(base, rel)
+        if os.path.isfile(dest) or os.path.islink(dest):
+            raise ApiError(400, "archive target is a file")
+
+        def guard(members_with_size):
+            if len(members_with_size) > ARCHIVE_MAX_MEMBERS:
+                raise ApiError(413, "archive has too many members")
+            if sum(size for _, size in members_with_size) > \
+                    ARCHIVE_MAX_EXTRACTED:
+                raise ApiError(413, "archive expands past the size limit")
+
+        try:
+            tf = tarfile.open(fileobj=io.BytesIO(blob), mode="r:*")
+        except tarfile.TarError:
+            tf = None
+        if tf is not None:
+            with tf:
+                all_members = tf.getmembers()
+                files = [m for m in all_members if m.isfile()]
+                skipped = len(all_members) - len(files)
+                guard([(m.name, m.size) for m in files])
+                targets = []
+                for m in files:
+                    t = self._archive_dest(base, rel, m.name)
+                    if t:
+                        targets.append((m, t))
+                written = 0
+                for m, t in targets:
+                    src = tf.extractfile(m)
+                    if src is None:
+                        continue
+                    with src:
+                        self._archive_write(t, src)
+                    written += m.size
+            return {"path": rel, "files": len(targets), "bytes": written,
+                    "skipped": skipped}
+
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(blob))
+        except zipfile.BadZipFile:
+            raise ApiError(400, "not a tar or zip archive")
+        with zf:
+            # is_dir() covers "name/" entries; the mode check drops unix
+            # symlinks stored inside zips.
+            infos = [i for i in zf.infolist()
+                     if not i.is_dir() and
+                     (i.external_attr >> 16) & 0o170000 != 0o120000]
+            guard([(i.filename, i.file_size) for i in infos])
+            targets = []
+            for i in infos:
+                t = self._archive_dest(base, rel, i.filename)
+                if t:
+                    targets.append((i, t))
+            written = 0
+            for i, t in targets:
+                try:
+                    with zf.open(i) as src:
+                        self._archive_write(t, src)
+                except (RuntimeError, zipfile.BadZipFile) as e:
+                    raise ApiError(400, "unreadable archive member: %s" % e)
+                written += i.file_size
+        return {"path": rel, "files": len(targets), "bytes": written,
+                "skipped": len(zf.infolist()) - len(infos)}
+
     def prune(self, yes=False):
         """Remove what no instance record refers to.
 
@@ -2208,6 +2333,12 @@ def make_handler(sup, token):
                                             "uuid": row["uuid"],
                                             "data": kept, "purged": purged,
                                             "blocked": blocked})
+                if parts[:2] == ["api", "volumes"] and len(parts) == 5 \
+                        and parts[3] == "fs" and parts[4] == "file":
+                    base = sup.volume_dir_by_name(
+                        urllib.parse.unquote(parts[2]))
+                    rel = qs.get("path", [""])[0]
+                    return self._send(200, sup.fs_delete_at(base, rel))
                 if parts[:2] == ["api", "volumes"] and len(parts) == 3:
                     yes = qs.get("yes", ["0"])[0].lower() not in (
                         "0", "", "no", "false")
@@ -2239,8 +2370,24 @@ def make_handler(sup, token):
                     rel = qs.get("path", [""])[0]
                     return self._send(200, sup.fs_write_at(
                         base, rel, self._raw_body()))
+                if len(parts) == 5 and parts[:2] == ["api", "volumes"] \
+                        and parts[3] == "fs" and parts[4] == "archive":
+                    # Same contract as /fs/file, one level up: a tar/zip
+                    # bundle lands whole under ?path= so batch deploys are a
+                    # single request.
+                    base = sup.volume_dir_by_name(
+                        urllib.parse.unquote(parts[2]))
+                    rel = qs.get("path", [""])[0]
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > ARCHIVE_LIMIT:
+                        return self._send(413, error_payload(
+                            413, "archive too large",
+                            hint="limit is %d bytes" % ARCHIVE_LIMIT))
+                    return self._send(200, sup.fs_unpack_at(
+                        base, rel, self._raw_body()))
                 return self._send(404, error_payload(
-                404, "not found", hint="PUT /api/volumes/<name>/fs/file?path=..."))
+                404, "not found", hint="PUT /api/volumes/<name>/fs/file?path=... "
+                                      "or /fs/archive?path=..."))
             except (ValueError, IndexError):
                 return self._send(400, error_payload(
                 400, "bad request", hint="检查参数；us --help 查看用法"))
