@@ -5,6 +5,13 @@
 `tools/` 是受 Git 管理的脚本目录（构建入口 `build_virtpass.ps1` 在仓库根）。
 所有脚本假定从仓库根执行、产物在 `release.windows.x86_64/`。
 
+## 客户 CLI
+
+| 脚本 | 内容 | 备注 |
+|---|---|---|
+| `us.py` | 云服务客户 CLI：`auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health` | 默认走云 API；公开帮助只含业务语义；`--json` 固定信封、退出码与 request_id |
+| `us_selftest.py` | mock 云 API 契约自测（22 checks） | `python tools/us_selftest.py --probe`，无真实云/guest 依赖；实测约 3.3 s |
+
 ## 端到端驱动（跑真的 guest，按 run 隔离）
 
 | 脚本 | 内容 | 备注 |

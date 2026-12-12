@@ -85,6 +85,13 @@
 
 ## 工具
 
+### 客户 CLI
+
+| 脚本 | 内容 |
+|---|---|
+| `tools/us.py` | 云服务客户 CLI：auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health；`--json` 契约、固定退出码与 request_id |
+| `tools/us_selftest.py` | mock 云 API 契约自测：信封、错误映射、退出码、卷原始字节路径 |
+
 ### 构建入口与沙箱辅助
 
 | 脚本 | 内容 |
