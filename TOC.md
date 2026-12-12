@@ -181,5 +181,5 @@
 
 | 文件 | 用途 |
 |---|---|
-| `skills/userland-vm/SKILL.md` | 唯一 Skill：客户路径用 `us` 操作实例/日志/卷，维护者路径保留 supervisor/ssh 调试配方 |
+| `skills/userland-vm/SKILL.md` | 唯一客户 Skill：只用 `us` 操作实例/日志/卷；边界见同目录 `README.txt` |
 | `C:\Users\linswin\.agents\skills\userland-vm\SKILL.md` | harness 加载副本；须与仓库副本一致 |

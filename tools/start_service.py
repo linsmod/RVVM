@@ -109,7 +109,7 @@ def main():
         print("token     : %s" % args.token)
         print("supervisor: http://%s" % args.supervisor_bind)
         print("cloud API : http://%s" % args.api_bind)
-        print("skill URL : http://%s/SKILL.md" % args.api_bind)
+        print("skill URL : http://%s/SKILL.md" % args.supervisor_bind)
         for cmd in planned:
             print("run       : %s" % " ".join(cmd))
         return 0
@@ -129,7 +129,7 @@ def main():
         print("cloud adapter started (pid %d), log %s" %
               (pid, root / "adapter.log"))
     print("token     : %s" % args.token)
-    print("skill URL : http://%s/SKILL.md" % args.api_bind)
+    print("skill URL : http://%s/SKILL.md" % args.supervisor_bind)
     return 0
 
 

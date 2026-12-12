@@ -2406,6 +2406,7 @@ VENDOR_FILES = {
 WEB_ASSETS = {
     "style.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "SKILL.md": "text/markdown; charset=utf-8",
 }
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
