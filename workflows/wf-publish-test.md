@@ -21,7 +21,6 @@
 - Python 3，仅标准库（`pathlib` / `tarfile` / `hashlib` / `subprocess`）。
 - 构建树已存在且含 `guest-sdk`；缺 `guest-sdk` 时先跑 `tools/pack_sdk.py`（见下方命令）。
 - 本机托盘宿主在线：`qcmd host status` → `qchost: online`。**必须用 `qcmd exec` 走沙箱外**：宿主注入的 `tsbx.dll` 会让 MSYS2 的 `cc1.exe` 崩（`0xC00004BC`），构建和 `pack_sdk.py` 的联网步骤在沙箱内不可靠。
-- 有用户实例在跑时**不要** `make dist`：relink 会被 Windows 文件锁挡住。先 `qcmd ps` 看实例归属；属于用户就不终止，改用 `--no-build`。本次实测 `rvvm_ash` 是用户 supervisor（job-51）的 core，因此走 `--no-build`。
 
 ## 关键路径
 
