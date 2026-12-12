@@ -1,5 +1,7 @@
 # tools 索引
 
+> 兼容入口：统一索引已迁到根目录 `TOC.md`。新增或移动工具请更新 `TOC.md`；本文件保留旧引用。
+
 `tools/` 是受 Git 管理的脚本目录（构建入口 `build_virtpass.ps1` 在仓库根）。
 所有脚本假定从仓库根执行、产物在 `release.windows.x86_64/`。
 

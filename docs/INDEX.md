@@ -1,5 +1,7 @@
 # docs 索引
 
+> 兼容入口：统一索引已迁到根目录 `TOC.md`。新增或移动文档请更新 `TOC.md`；本文件保留旧引用。
+
 前缀约定见 `../AGENTS.md`（`arch-` 现状 / `design-` 设计 / `fix-` 修复史 / `todo-` 计划 / `task-` 单次任务）。
 `hist-lessons.md` 是 AGENTS「问题跟踪与处理」条款点名的固定文件名，专门放可复用教训。
 

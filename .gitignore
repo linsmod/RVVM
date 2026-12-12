@@ -48,6 +48,8 @@ __pycache__/
 
 # Explicitly track agent/项目文档（issues/ 按 AGENTS.md 约定不入 Git）
 !/AGENTS.md
+!/AGENT-ENV.md
+!/TOC.md
 !/docs/
 !/workflows/
 # Agent skills kept with the project (the harness also installs them under
