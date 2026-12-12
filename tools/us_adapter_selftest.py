@@ -81,6 +81,7 @@ class MockSupervisorHandler(BaseHTTPRequestHandler):
             if action == "exec":
                 return self.ok({"stdout": "ok\n", "stderr": "", "exit": 0})
             if action in ("start", "stop"):
+                self.server.calls.append((action, ref))
                 return self.ok({"name": ref, "uuid": "uuid-1",
                                 "actual": "running" if action == "start"
                                 else "stopped"})
@@ -94,7 +95,9 @@ class MockSupervisorHandler(BaseHTTPRequestHandler):
 
 
 class MockSupervisor(ThreadingHTTPServer):
-    pass
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.calls = []
 
 
 def run_cli(base_env, args):
@@ -163,6 +166,16 @@ def main():
                   data["data"]["stdout"] == "ok\n" and
                   data["data"]["exit"] == 0,
                   json.dumps(data))
+
+            supervisor.calls.clear()
+            proc = run_cli(env, ["--json", "restart", "demo"])
+            data = parse_json(proc)
+            check("adapter restart running instance",
+                  proc.returncode == 0 and
+                  data["data"].get("actual") == "running" and
+                  ("stop", "demo") in supervisor.calls and
+                  ("start", "demo") in supervisor.calls,
+                  json.dumps(data) + " calls=" + repr(supervisor.calls))
 
             proc = run_cli(env, ["--json", "health"])
             data = parse_json(proc)

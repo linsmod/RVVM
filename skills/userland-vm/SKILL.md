@@ -48,6 +48,8 @@ us tail demo run.log -n 40
 us tail demo run.log -f
 ```
 
+`us restart` 可对运行中的实例执行：客户 CLI 在 adapter 层先 stop 再 start，复用原数据卷。
+
 ### 数据卷
 
 数据卷文件通过 `us` 访问，不要直接编辑宿主目录。
@@ -173,7 +175,7 @@ python tools/supervisor/us.py volume rm <卷名> --yes
 
 - 名字格式 `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`，首尾不能是 `.` 或 `-`；它同时是 guest hostname。
 - `us start` 失败时退出码 1，并打印原因和下一步。
-- `us restart` 只用于 stopped/crashed/failed；对运行中的实例返回 409。
+- 内部 `python tools/supervisor/us.py restart` 仍只用于 stopped/crashed/failed；客户 `us restart` 由 adapter 做 stop+start。
 - 数据卷默认保留：`us rm --purge` 连它一起删；`us prune --yes` 批量清理不再被引用的卷。
 - `--purge` 只看实际结果：被占用时会列出 blocked 并退出 1。
 

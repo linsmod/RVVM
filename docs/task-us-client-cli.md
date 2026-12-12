@@ -159,7 +159,7 @@ python tools/publish-TEST.py --probe
 7. 非 `--json` 输出不含信封。
 8. `us auth --logout` 删除 token 文件。
 
-2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py tools/publish-TEST.py` 通过；`python tools/us_selftest.py --probe` **PASS: 23 checks (3.33s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 8 checks (2.09s)**；`python tools/publish-TEST.py --probe` **0 failure(s)**（含 `tools/us.py`、`tools/us_adapter.py`、wrapper、唯一 Skill 与直接 `http://<host>/SKILL.md` 发布检查）。无真实云、supervisor 或 guest 依赖。
+2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py tools/publish-TEST.py` 通过；`python tools/us_selftest.py --probe` **PASS: 23 checks (3.33s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 9 checks (2.33s)**；`python tools/publish-TEST.py --probe` **0 failure(s)**（含 `tools/us.py`、`tools/us_adapter.py`、wrapper、唯一 Skill 与直接 `http://<host>/SKILL.md` 发布检查）。无真实云、supervisor 或 guest 依赖。
 
 首次运行曾 5/22 failed：测试顺序把 `list` 放在 `auth` 前，且 mock 的卷 raw 路由层级写错；两处已修后复测全绿。adapter 自测首跑因参数解析未接 `--probe` 失败，已修后复测全绿。
 

@@ -272,12 +272,21 @@ def make_handler():
                             suffix += "?fields=" + urllib.parse.quote(fields, safe="")
                         payload = self.proxy("GET", self.ref_path(ref, suffix))
                         return self.ok("inspect", {"instance": payload})
-                    if action in ("restart", "stop") and method == "POST":
-                        self.command_name = action
-                        target = "start" if action == "restart" else "stop"
+                    if action == "restart" and method == "POST":
+                        self.command_name = "restart"
+                        self.proxy("POST", self.ref_path(ref, "/stop"), {})
                         payload = self.proxy(
-                            "POST", self.ref_path(ref, "/" + target), {})
-                        return self.ok(action, {
+                            "POST", self.ref_path(ref, "/start"), {})
+                        return self.ok("restart", {
+                            "name": payload.get("name") or ref,
+                            "uuid": payload.get("uuid"),
+                            "actual": payload.get("actual"),
+                        })
+                    if action == "stop" and method == "POST":
+                        self.command_name = "stop"
+                        payload = self.proxy(
+                            "POST", self.ref_path(ref, "/stop"), {})
+                        return self.ok("stop", {
                             "name": payload.get("name") or ref,
                             "uuid": payload.get("uuid"),
                             "actual": payload.get("actual"),
