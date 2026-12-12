@@ -57,7 +57,7 @@ TAIL_WINDOW = 64 * 1024         # first window when collecting the last N lines
 TAIL_WINDOW_MAX = 16 * 1024 * 1024  # ceiling: a huge -n returns what fits
 STREAM_MAX = 16                 # concurrent log streams per daemon
 PORT_BASE = 7910           # 7900 is the dev/test port, instances start above it
-TOKEN_ENV = US_TOKEN 
+TOKEN_ENV = "US_TOKEN"
 STREAM_SLOTS = threading.BoundedSemaphore(STREAM_MAX)
 
 
