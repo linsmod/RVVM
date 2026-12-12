@@ -12,7 +12,7 @@
 <div id="app">
   <header id="actionbar">
     <h1>SUPERVISOR</h1>
-    <input id="token" placeholder="token（必填）" autocomplete="off">
+    <button id="btn-auth" data-action="auth-open" title="设置或更换 daemon token">token</button>
     <span class="sep"></span>
     <input id="new-name" placeholder="名字（必填）" autocomplete="off">
     <input id="new-data" placeholder="数据卷（可空）" autocomplete="off">
@@ -69,6 +69,23 @@
     <span id="st-time"></span>
   </footer>
 </div>
+
+<div id="auth" hidden>
+  <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <h2 id="auth-title">需要 token</h2>
+    <p id="auth-msg">daemon 拒绝了当前 token。粘贴正确的 token 后连接。</p>
+    <input id="auth-token" placeholder="token" autocomplete="off" spellcheck="false">
+    <div id="auth-error" class="auth-error" hidden></div>
+    <div class="auth-rows">
+      <button id="auth-connect" data-action="auth-connect" class="primary">连接</button>
+      <button data-action="auth-clear">清除已保存</button>
+      <button data-action="auth-cancel">稍后</button>
+    </div>
+    <p class="auth-hint">StartService.bat 默认 token 是 <code>sk-test</code>；
+      手工启动看启动输出里的 <code>token : …</code> 一行。token 只保存在本浏览器。</p>
+  </div>
+</div>
+
 <div id="toast"></div>
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>

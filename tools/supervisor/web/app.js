@@ -21,8 +21,12 @@ function toast(message, bad) {
   el._timer = setTimeout(() => { el.style.display = "none"; }, 4000);
 }
 
+function tokenValue() {
+  return (localStorage.getItem("us_token") || "").trim();
+}
+
 async function api(method, path, body) {
-  const token = $("token").value.trim();
+  const token = tokenValue();
   const headers = token ? { Authorization: "Bearer " + token } : {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
@@ -35,6 +39,11 @@ async function api(method, path, body) {
     const e = new Error(data.error || "HTTP " + response.status);
     e.code = data.code || "";
     e.hint = data.hint || "";
+    e.status = response.status;
+    if (response.status === 401) {
+      $("btn-auth").classList.remove("authed");
+      showAuth("daemon 拒绝了当前 token（服务重启换了 token，或还没填过）。");
+    }
     throw e;
   }
   return data;
@@ -43,6 +52,87 @@ async function api(method, path, body) {
 function describeError(prefix, e) {
   const text = prefix + ((e && e.message) ? e.message : String(e));
   return (e && e.hint) ? text + " — " + e.hint : text;
+}
+
+// ---------------------------------------------------------------- auth
+//
+// The daemon token is the only credential; it lives in this browser, not on
+// the server. A 401 (daemon restarted with another token, or no token yet)
+// opens a dialog instead of leaving the page stuck on "daemon 不可达".
+
+let authDismissed = false;
+
+function showAuth(message) {
+  if (authDismissed || !$("auth").hidden) return;
+  if (message) $("auth-msg").textContent = message;
+  $("auth").hidden = false;
+  const input = $("auth-token");
+  if (!input.value) input.value = tokenValue();
+  input.focus();
+  input.select();
+  $("st-daemon").textContent = "需要 token";
+}
+
+function hideAuth() {
+  $("auth").hidden = true;
+  setAuthError("");
+}
+
+function setAuthError(text) {
+  const el = $("auth-error");
+  el.textContent = text || "";
+  el.hidden = !text;
+}
+
+function storeToken(value) {
+  const token = (value || "").trim();
+  if (token) localStorage.setItem("us_token", token);
+  else localStorage.removeItem("us_token");
+  $("auth-token").value = token;
+  $("btn-auth").classList.toggle("authed", Boolean(token));
+  authDismissed = false;
+}
+
+// The header no longer shows the token itself, only this entry point: it opens
+// the same dialog the 401 path uses, so the value can be replaced or cleared
+// at any time without waiting for a failed request.
+function openAuthDialog() {
+  authDismissed = false;
+  if (!$("auth").hidden) { $("auth-token").focus(); return; }
+  $("auth-msg").textContent = tokenValue()
+    ? "更换 token：粘贴新的 token 后连接。"
+    : "还没有 token。粘贴一个再连接。";
+  $("auth-token").value = tokenValue();
+  $("auth").hidden = false;
+  $("auth-token").focus();
+  $("auth-token").select();
+}
+
+async function authConnect() {
+  const value = $("auth-token").value.trim();
+  if (!value) return setAuthError("先粘贴 token。");
+  const button = $("auth-connect");
+  button.disabled = true;
+  setAuthError("");
+  try {
+    const response = await fetch("/api/health", {
+      headers: { Authorization: "Bearer " + value },
+    });
+    if (response.status === 401) {
+      return setAuthError("daemon 拒绝了这个 token。StartService.bat 默认是 sk-test；" +
+        "手工启动看启动输出里的 token 行。");
+    }
+    if (!response.ok) return setAuthError("daemon 返回 HTTP " + response.status);
+    storeToken(value);
+    hideAuth();
+    toast("已连接");
+    await refresh();
+  } catch (e) {
+    setAuthError("连不上 daemon：" + ((e && e.message) || e) +
+      " —— 先确认 StartService.bat 已运行、7911 端口在听。");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // One source of truth. The DOM is a projection of this object; only xterm owns
@@ -124,12 +214,104 @@ document.addEventListener("keydown", (e) => {
 
 // ---------------------------------------------------------------- terminal
 
+const RETRY_DELAYS = [500, 1000, 2000, 3000, 5000];
+
 function closeTerminal() {
-  if (!state.term) return;
+  const t = state.term;
+  if (!t) return;
   closeCtxMenu();
-  try { state.term.ws.close(); } catch (e) { /* already closed */ }
-  try { state.term.term.dispose(); } catch (e) { /* already disposed */ }
+  if (t.timer) clearTimeout(t.timer);
+  t.closed = true;
+  try { if (t.ws) t.ws.close(); } catch (e) { /* already closed */ }
+  try { t.term.dispose(); } catch (e) { /* already disposed */ }
   state.term = null;
+}
+
+function terminalNote(text) {
+  const t = state.term;
+  if (!t || t.note === text) return;
+  t.note = text;
+  t.term.write("\r\n\x1b[90m[" + text + "]\x1b[0m\r\n");
+}
+
+// The ssh endpoint only exists once the core is ready. The pane is created for
+// the selection immediately, but the websocket waits for `ssh_ready`; polls
+// call ensureTerminal() so a starting instance gets its terminal as soon as it
+// is up, and a dropped socket retries with backoff instead of dying for good.
+function ensureTerminal() {
+  const instance = current();
+  if (!instance) { closeTerminal(); return; }
+  if (!state.term || state.term.ref !== instance.uuid) {
+    connectTerminal(instance.uuid);
+  }
+  const t = state.term;
+  if (!t || t.closed) return;
+  if (!instance.ssh_ready) {
+    if (t.ws) {
+      try { t.ws.close(); } catch (e) { /* already closed */ }
+      t.ws = null;
+      t.connected = false;
+      renderStatus();
+    }
+    terminalNote(instance.actual === "starting"
+      ? "等待实例启动，sshd 就绪后自动连接"
+      : "实例未运行，启动后自动连接");
+    return;
+  }
+  if (t.ws && (t.ws.readyState === 0 || t.ws.readyState === 1)) return;
+  if (t.timer) return;
+  if (state.tab === "term") {
+    try { t.fit.fit(); } catch (e) { /* pane hidden */ }
+  }
+  openSocket();
+}
+
+function openSocket() {
+  const t = state.term;
+  if (!t || t.closed) return;
+  const instance = state.instances.find((i) => i.uuid === t.ref);
+  if (!instance || !instance.ssh_ready) return;
+  t.timer = null;
+  const protocol = location.protocol === "https:" ? "wss" : "ws";
+  const token = encodeURIComponent(tokenValue());
+  const ws = new WebSocket(
+    `${protocol}://${location.host}/ws/${encodeURIComponent(t.ref)}?token=${token}` +
+    `&cols=${t.term.cols}&rows=${t.term.rows}`);
+  ws.binaryType = "arraybuffer";
+  t.ws = ws;
+  t.note = "";
+  ws.onmessage = (e) => {
+    if (state.term === t && t.ws === ws) t.term.write(new Uint8Array(e.data));
+  };
+  ws.onopen = () => {
+    if (state.term !== t || t.ws !== ws) return;
+    t.connected = true;
+    t.retry = 0;
+    renderStatus();
+  };
+  ws.onclose = () => {
+    if (state.term !== t || t.closed || t.ws !== ws) return;
+    t.connected = false;
+    t.ws = null;
+    renderStatus();
+    if (!$("auth").hidden || !tokenValue()) {
+      // Re-authentication is pending; polling is paused too. The next
+      // successful refresh calls ensureTerminal(), which reconnects.
+      terminalNote("等待 token");
+      return;
+    }
+    const now = state.instances.find((i) => i.uuid === t.ref);
+    if (!now || !now.ssh_ready) {
+      terminalNote("连接已关闭");
+      return;
+    }
+    const delay = RETRY_DELAYS[Math.min(t.retry, RETRY_DELAYS.length - 1)];
+    t.retry += 1;
+    terminalNote(`连接断开，${(delay / 1000).toFixed(delay % 1000 ? 1 : 0)}s 后重连` +
+      `（第 ${t.retry} 次）`);
+    t.timer = setTimeout(() => { t.timer = null; openSocket(); }, delay);
+  };
+  ws.onerror = () => { if (state.term === t) terminalNote("连接错误"); };
 }
 
 function connectTerminal(ref) {
@@ -139,50 +321,16 @@ function connectTerminal(ref) {
   term.loadAddon(fit);
   term.open($("term"));
   fit.fit();
-
-  const protocol = location.protocol === "https:" ? "wss" : "ws";
-  const token = encodeURIComponent($("token").value.trim());
-  const ws = new WebSocket(
-    `${protocol}://${location.host}/ws/${encodeURIComponent(ref)}?token=${token}` +
-    `&cols=${term.cols}&rows=${term.rows}`);
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = (e) => term.write(new Uint8Array(e.data));
-  ws.onclose = () => {
-    if (state.term && state.term.ws === ws) {
-      state.term.connected = false;
-      renderStatus();
-    }
-    term.write("\r\n\x1b[90m[连接已关闭]\x1b[0m");
-  };
-  ws.onerror = () => term.write("\r\n\x1b[31m[连接错误]\x1b[0m");
-  ws.onopen = () => {
-    if (state.term && state.term.ws === ws) {
-      state.term.connected = true;
-      renderStatus();
-    }
+  state.term = {
+    ref, term, fit, ws: null, connected: false,
+    retry: 0, timer: null, closed: false, note: "",
   };
   term.onData((data) => {
-    if (ws.readyState === 1) ws.send(new TextEncoder().encode(data));
+    const t = state.term;
+    if (t && t.ws && t.ws.readyState === 1) {
+      t.ws.send(new TextEncoder().encode(data));
+    }
   });
-
-  const copyText = (text) => {
-    if (!text) return;
-    if (!navigator.clipboard || !navigator.clipboard.writeText) {
-      toast("此浏览器不提供剪贴板写入", true);
-      return;
-    }
-    navigator.clipboard.writeText(text)
-      .catch(() => toast("复制失败：浏览器拒绝写剪贴板", true));
-  };
-  const paste = () => {
-    if (!navigator.clipboard || !navigator.clipboard.readText) {
-      toast("此浏览器不提供剪贴板读取，请用 Ctrl+V", true);
-      return;
-    }
-    navigator.clipboard.readText()
-      .then((text) => { if (text) { term.paste(text); term.focus(); } })
-      .catch(() => toast("剪贴板读取被拒绝，请用 Ctrl+V / Ctrl+Shift+V", true));
-  };
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown" || ev.altKey || ev.metaKey) return true;
@@ -193,21 +341,48 @@ function connectTerminal(ref) {
     if (ev.ctrlKey && !ev.shiftKey && ev.code === "KeyV") return false;
     return true;
   });
-  $("term").addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    const selection = term.getSelection();
-    showCtxMenu(e.clientX, e.clientY, [
-      ["复制", "Ctrl+Shift+C", () => {
-        if (selection) copyText(selection); else toast("没有选中内容");
-      }],
-      ["粘贴", "Ctrl+V", paste],
-      ["全选", "", () => term.selectAll()],
-    ]);
-  });
 
-  state.term = { ref, term, fit, ws, connected: false };
   term.focus();
 }
+
+// Clipboard helpers live at module scope: the #term element is reused by every
+// selection, so a per-connect contextmenu listener would pile up and keep stale
+// terminals alive.
+function copyText(text) {
+  if (!text) return;
+  if (!navigator.clipboard || !navigator.clipboard.writeText) {
+    toast("此浏览器不提供剪贴板写入", true);
+    return;
+  }
+  navigator.clipboard.writeText(text)
+    .catch(() => toast("复制失败：浏览器拒绝写剪贴板", true));
+}
+
+function pasteIntoTerm() {
+  const t = state.term;
+  if (!t) return;
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    toast("此浏览器不提供剪贴板读取，请用 Ctrl+V", true);
+    return;
+  }
+  navigator.clipboard.readText()
+    .then((text) => { if (text) { t.term.paste(text); t.term.focus(); } })
+    .catch(() => toast("剪贴板读取被拒绝，请用 Ctrl+V / Ctrl+Shift+V", true));
+}
+
+$("term").addEventListener("contextmenu", (e) => {
+  const t = state.term;
+  if (!t) return;
+  e.preventDefault();
+  const selection = t.term.getSelection();
+  showCtxMenu(e.clientX, e.clientY, [
+    ["复制", "Ctrl+Shift+C", () => {
+      if (selection) copyText(selection); else toast("没有选中内容");
+    }],
+    ["粘贴", "Ctrl+V", pasteIntoTerm],
+    ["全选", "", () => t.term.selectAll()],
+  ]);
+});
 
 function fitTerminal() {
   if (state.term && state.tab === "term") {
@@ -285,12 +460,16 @@ async function previewFile(path) {
 async function downloadFile(path) {
   const ref = state.selected;
   if (ref === null) return;
-  const token = $("token").value.trim();
+  const token = tokenValue();
   const headers = token ? { Authorization: "Bearer " + token } : {};
   try {
     const response = await fetch(
       `/api/instances/${ref}/fs/file?path=${encodeURIComponent(path)}&raw=1`,
       { headers });
+    if (response.status === 401) {
+      showAuth("下载被拒绝：token 无效。");
+      return;
+    }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const url = URL.createObjectURL(await response.blob());
     const anchor = document.createElement("a");
@@ -390,9 +569,13 @@ function renderStatus() {
   $("st-stage").textContent = starting.length
     ? `${nameOf(starting[0])}: ${stageLabel(starting[0])}…`
     : (failed ? `${failed} 个失败实例` : "");
-  $("st-term").textContent = state.term
-    ? `终端 ${state.term.ref.slice(0, 8)} ${state.term.connected ? "已连接" : "连接中"}`
-    : "终端未连接";
+  if (state.term) {
+    const phase = state.term.connected ? "已连接"
+      : (!selected || !selected.ssh_ready ? "等待启动" : "连接中");
+    $("st-term").textContent = `终端 ${state.term.ref.slice(0, 8)} ${phase}`;
+  } else {
+    $("st-term").textContent = "终端未连接";
+  }
   $("st-time").textContent = state.refreshed
     ? `刷新 ${state.refreshed}` : "";
 }
@@ -408,6 +591,9 @@ function render() {
 // ---------------------------------------------------------------- loading
 
 async function refresh() {
+  // While the token dialog is open there is nothing to poll: every request
+  // would answer 401 and only add noise to the daemon log.
+  if (!$("auth").hidden) return;
   try {
     const [healthData, instanceData] = await Promise.all([
       api("GET", "/api/health"),
@@ -423,12 +609,14 @@ async function refresh() {
       state.log = [];
     }
     state.refreshed = new Date().toLocaleTimeString();
+    ensureTerminal();
     render();
     if (state.tab === "data" && state.selected !== null) loadFiles(state.file.path);
     if (state.tab === "log" && state.selected !== null) loadLog();
   } catch (e) {
     state.daemon = null;
-    $("st-daemon").textContent = describeError("daemon 不可达：", e);
+    $("st-daemon").textContent = (e && e.status === 401)
+      ? "需要 token" : describeError("daemon 不可达：", e);
     $("st-stage").textContent = "";
   }
 }
@@ -451,7 +639,7 @@ function selectInstance(ref) {
   state.file = { path: "", entries: [], preview: null, error: "" };
   state.log = [];
   closeTerminal();
-  if (ref !== null) connectTerminal(ref);
+  ensureTerminal();
   render();
   if (state.tab === "data" && ref !== null) loadFiles("");
   if (state.tab === "log" && ref !== null) loadLog();
@@ -579,14 +767,33 @@ document.addEventListener("click", (e) => {
     if (target.dataset.kind === "dir") loadFiles(target.dataset.path);
     else previewFile(target.dataset.path);
   } else if (action === "fs-download") downloadFile(target.dataset.path);
+  else if (action === "auth-connect") authConnect();
+  else if (action === "auth-clear") {
+    storeToken("");
+    setAuthError("已清除浏览器保存的 token。");
+  } else if (action === "auth-cancel") {
+    // Let the user look at the (stale) page; polling stays paused while the
+    // token is missing, and the header "token" button re-opens the dialog.
+    authDismissed = true;
+    hideAuth();
+    if (!tokenValue()) $("st-daemon").textContent = "需要 token";
+  } else if (action === "auth-open") {
+    openAuthDialog();
+  }
 });
 
-$("token").value = localStorage.getItem("us_token") || "";
-$("token").addEventListener("change", () => {
-  localStorage.setItem("us_token", $("token").value.trim());
-  refresh();
+$("auth-token").value = tokenValue();
+$("btn-auth").classList.toggle("authed", Boolean(tokenValue()));
+$("auth-token").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); authConnect(); }
 });
 window.addEventListener("resize", fitTerminal);
 
-refresh();
-setInterval(refresh, 3000);
+if (tokenValue()) refresh();
+else showAuth("还没有 token。粘贴一个再连接。");
+
+setInterval(() => {
+  if (!$("auth").hidden) return;
+  if (!tokenValue()) return;
+  refresh();
+}, 3000);
