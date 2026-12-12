@@ -89,8 +89,10 @@
 
 | 脚本 | 内容 |
 |---|---|
-| `tools/us.py` | 云服务客户 CLI：auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health；`--json` 契约、固定退出码与 request_id |
+| `tools/us.py` | 云服务客户 CLI：auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health；`--json` 契约、固定退出码与 request_id；默认 `127.0.0.1:8800` / `sk-test` |
 | `tools/us_selftest.py` | mock 云 API 契约自测：信封、错误映射、退出码、卷原始字节路径 |
+| `tools/us_adapter.py` | 单机最小云 API adapter：静态 token，把 `/v1/*` 映射到 supervisor API，统一信封与 request_id |
+| `tools/us_adapter_selftest.py` | CLI → adapter → mock supervisor 端到端自测 |
 
 ### 构建入口与沙箱辅助
 

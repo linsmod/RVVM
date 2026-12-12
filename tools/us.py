@@ -38,6 +38,8 @@ from pathlib import Path
 HELP = __doc__ or ""
 
 EXIT_OK = 0
+DEFAULT_API_URL = "http://127.0.0.1:8800"
+DEFAULT_TOKEN = "sk-test"
 CODE_EXIT = {
     "BAD_REQUEST": 2,
     "AUTH_EXPIRED": 3,
@@ -106,8 +108,7 @@ def api_url():
     url = load_config().get("api_url")
     if url:
         return str(url).rstrip("/")
-    raise CliError("BAD_REQUEST", "cloud API URL is not configured",
-                   "set US_API_URL or <US_HOME>/config.json api_url", 2)
+    return DEFAULT_API_URL
 
 
 def token_path():
@@ -120,9 +121,9 @@ def read_token():
         return env.strip()
     try:
         with open(token_path(), "r", encoding="utf-8") as f:
-            return f.read().strip()
+            return f.read().strip() or DEFAULT_TOKEN
     except OSError:
-        return ""
+        return DEFAULT_TOKEN
 
 
 def save_token(token):
