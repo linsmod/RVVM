@@ -15,6 +15,7 @@ description: Use the `us` CLI to manage cloud-backed userland VM instances, comm
 
 - 发布包的 `tools/` 目录应在 `PATH` 中；否则用 `python tools/us.py ...` 代替下面的 `us ...`。
 - 默认云 API：`http://127.0.0.1:8800`，默认 token：`sk-test`。平台给了其它地址时用 `US_API_URL` 覆盖。
+- 整条客户链路默认只用这一个 `sk-test`：adapter 会把它同时作为 supervisor token。旧 daemon 才需要 `--supervisor-token` 或 `US_SUPERVISOR_TOKEN` 单独指定。
 - 本地部署若 adapter 未启动：确认 supervisor 在 `127.0.0.1:7911`，然后：
 
 ```powershell
@@ -145,7 +146,7 @@ python tools/supervisor/us.py health
 python tools/supervisor/us.py list
 ```
 
-- token 解析顺序：`--token` > `US_TOKEN` > `SUPERVISOR_TOKEN` > `--token-file` > 最新 `release.*/runtime/supervisor/token`。
+- token 解析顺序：`--token` > `US_TOKEN` > `US_TOKEN` > `--token-file` > 最新 `release.*/runtime/supervisor/token`。
 - daemon 不在：`python tools/supervisor/supervisor.py --bind 127.0.0.1:7911`（前台）。
 - daemon 要活在你正在用的会话里：前台、后台任务、托盘都行。
 - release 树必须同时有 `rvvm_ash_x86_64.exe` 和 `bundle/{rootfs,system,apps}.tar.gz`。
@@ -221,7 +222,7 @@ vm --start probe
 - 不要直接打开 `<data-root>/volumes/...`；一律走卷 API / `us tail` / `us volume ...`。
 - 任务结束清理自己起的实例；用户实例操作前先问。
 - `us start` 报 `(exit code 5)` 是宿主侧终止 core，不是 core 或 bundle 故障。
-- 401 unauthorized：daemon 强制 token；用 `--token-file` 或 `SUPERVISOR_TOKEN`。
+- 401 unauthorized：daemon 强制 token；用 `--token-file` 或 `US_TOKEN`。
 - `df`/`stat -f` 是合成预算，`stat` 的 inode 是 hash 后的 guest 值。
 - guest 里 root 无口令、ssh 只监听 127.0.0.1；不要把实例端口暴露出去。
 

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from us_adapter import CloudAdapter  # noqa: E402
+from us_adapter import DEFAULT_TOKEN, CloudAdapter  # noqa: E402
 
 
 def payload(ok, data=None, error=None, request_id=""):
@@ -59,6 +59,8 @@ class MockSupervisorHandler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         path = urllib.parse.urlparse(self.path).path
+        if self.headers.get("Authorization") != "Bearer " + DEFAULT_TOKEN:
+            return self.error(401, "unauthorized", "unauthorized")
         if path == "/api/health":
             return self.ok({"version": "mock", "release": "test"})
         if path == "/api/instances" and method == "GET":
@@ -132,7 +134,7 @@ def main():
     supervisor = MockSupervisor(("127.0.0.1", 0), MockSupervisorHandler)
     adapter = CloudAdapter("127.0.0.1:0",
                            "http://127.0.0.1:%d" % supervisor.server_port,
-                           "sup-token", "sk-test")
+                           DEFAULT_TOKEN, DEFAULT_TOKEN)
     threads = [
         threading.Thread(target=supervisor.serve_forever, daemon=True),
         threading.Thread(target=adapter.serve_forever, daemon=True),

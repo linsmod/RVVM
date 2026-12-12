@@ -6,10 +6,10 @@ contract onto the existing supervisor HTTP API. Defaults:
   bind             127.0.0.1:8800
   cloud token      sk-test
   supervisor API   http://127.0.0.1:7911
+  supervisor token same as cloud token; override via --supervisor-token
 """
 
 import argparse
-import importlib.util
 import json
 import os
 import sys
@@ -33,17 +33,6 @@ class ProxyError(Exception):
         self.code = code
         self.message = message
         self.hint = hint
-
-
-def default_supervisor_token():
-    path = ROOT / "tools" / "supervisor" / "us.py"
-    try:
-        spec = importlib.util.spec_from_file_location("supervisor_us_client", str(path))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.token_value()
-    except Exception:
-        return ""
 
 
 def envelope(ok, command, data, error, request_id):
@@ -460,15 +449,18 @@ def main():
     p.add_argument("--token", default=DEFAULT_TOKEN)
     p.add_argument("--supervisor-url", default=os.environ.get(
         "US_SUPERVISOR_URL", DEFAULT_SUPERVISOR_URL))
-    p.add_argument("--supervisor-token", default=None)
+    p.add_argument("--supervisor-token", default=None,
+                   help="legacy override for a supervisor with a different "
+                        "token; default is the single cloud token")
     a = p.parse_args()
-    sup_token = a.supervisor_token
-    if sup_token is None:
-        sup_token = default_supervisor_token()
+    sup_token = a.supervisor_token or os.environ.get("US_SUPERVISOR_TOKEN") \
+        or a.token
     server = CloudAdapter(a.bind, a.supervisor_url, sup_token, a.token)
     print("cloud adapter on http://%s -> %s (token %s)" % (
         a.bind, a.supervisor_url,
         "sk-..." if a.token else "none"))
+    print("supervisor token: %s" % (
+        "legacy override" if sup_token != a.token else "same as cloud token"))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

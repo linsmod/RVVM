@@ -137,6 +137,7 @@ us health
 - token 文件：`<US_HOME>/token`，创建时权限 0600（Windows 尽力而为）。
 - 配置文件：`<US_HOME>/config.json`，键 `api_url`。
 - 默认：`US_API_URL=http://127.0.0.1:8800`；无 token 文件且无 `US_TOKEN` 时默认 `sk-test`（服务端仍可拒绝）。
+- adapter 默认把同一个 `sk-test` 作为 supervisor token；旧 daemon 才需要 `--supervisor-token` 或 `US_SUPERVISOR_TOKEN` 覆盖。
 - 环境变量：`US_API_URL` 覆盖配置文件；`US_TOKEN` 覆盖 token 文件，用于 CI。
 - `us auth` 交互式提示（不回显）；`us auth <TOKEN>` 非交互式；`us auth --logout` 删除本地 token 文件。是否接受 `sk-test` 由服务端决定。
 
