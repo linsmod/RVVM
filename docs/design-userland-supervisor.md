@@ -19,7 +19,7 @@
 | 放置 | `tools/supervisor/`（受 Git 管理，不进 librvvm 构建） | 管理面是外部编排，不污染宿主源码 |
 | 隔离 | **每实例一个 rootfs 目录**：`runtime/roots/<port>-<uuid>`，经 rvvm_ash 新增的 `--rootfs <dir>` 传入 | rootfs 锁原为一树一 core；锁与 mode-store 随目录收放后，同树多实例互不争用（2026-11-18 实测两实例并发 ssh 全通）。`--memfs` 方案搁置：guest 启动即退（退出码 1），登记 `issues/INDEX.md` |
 | 命令执行 | core 自己的 ssh 端点（`vpshhd → tinysshnoneauthd`）：daemon 内 `ssh -p <port> 127.0.0.1 "<cmd>"` | vpssh 链已验证（fd-ownership 全程用它回归）；vp 客户端从管理面退役 |
-| 鉴权 | 静态 token（`SUPERVISOR_TOKEN` 环境变量），默认只绑 127.0.0.1 | 预览底线；guest 的 ssh 面是 tinysshnoneauthd（设计即无鉴权），绝不可因 supervisor 暴露到公网 |
+| 鉴权 | 静态 token（`US_TOKEN` 环境变量），默认只绑 127.0.0.1 | 预览底线；guest 的 ssh 面是 tinysshnoneauthd（设计即无鉴权），绝不可因 supervisor 暴露到公网 |
 
 ## 3. 事实源：DB 不做 liveness
 

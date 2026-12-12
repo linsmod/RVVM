@@ -77,12 +77,12 @@
    - `rvvm_ash` 新增 `--allow-guest-hostfs`，只给测试/高级用法显式打开；
      `rvvm_winhost` 默认关闭。
 2. **supervisor 永远需要 token**
-   - 无 `--token`/`SUPERVISOR_TOKEN` 时自动生成，写入
+   - 无 `--token`/`US_TOKEN` 时自动生成，写入
      `<release>/runtime/supervisor/token`（尽量 0600），启动只打印路径。
    - HTTP API 与 WebSocket 都要求 token，loopback 不再免鉴权。
    - `probe_daemon()` 收到 401 仍算「有 daemon 在」，提示 token required。
    - API 不再返回绝对 `release`/`rootfs`/`log_path`/`endpoint`；`note` 不拼全路径。
-   - `us.py` 读取 `--token`/`US_TOKEN`/`SUPERVISOR_TOKEN`，再回退到
+   - `us.py` 读取 `--token`/`US_TOKEN`/`US_TOKEN`，再回退到
      `runtime/supervisor/token`；`ws_smoke.py` 支持 token。
 3. **每实例独立 `/run/vpsessiond`**
    - supervisor 建 `runtime/run/<port>/`，把 `auth.pub`、`<port>.ready`、日志放进去。

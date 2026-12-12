@@ -149,7 +149,7 @@ def default_token_file():
 
 def token_value():
     token = OPTS["token"] or os.environ.get("US_TOKEN") or \
-        os.environ.get("SUPERVISOR_TOKEN")
+        os.environ.get(US_TOKEN )
     if token:
         return token
     path = default_token_file()
@@ -805,7 +805,7 @@ def cmd_doctor(_):
     print("daemon  : %s" % url)
     token = token_value()
     explicit = bool(OPTS["token"] or os.environ.get("US_TOKEN") or
-                    os.environ.get("SUPERVISOR_TOKEN"))
+                    os.environ.get(US_TOKEN ))
     if token:
         if explicit:
             source = "显式指定"

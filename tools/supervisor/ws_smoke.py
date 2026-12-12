@@ -3,7 +3,7 @@
 Speaks just enough RFC6455 client-side to validate the daemon's server side:
 handshake -> send a command -> expect the command's output back -> close.
 Usage: python ws_smoke.py <name|uuid> [token]
-Token: the argument, else US_TOKEN / SUPERVISOR_TOKEN, else the newest
+Token: the argument, else US_TOKEN , else the newest
 release.*/runtime/supervisor/token. The daemon requires one; loopback is not
 an authentication boundary (a guest shares the host's network stack)."""
 import base64
@@ -27,7 +27,7 @@ DAEMON_PORT = _DAEMON.port or 7911
 def token_value():
     if len(sys.argv) > 2 and sys.argv[2]:
         return sys.argv[2]
-    token = os.environ.get("US_TOKEN") or os.environ.get("SUPERVISOR_TOKEN")
+    token = os.environ.get("US_TOKEN") or os.environ.get(US_TOKEN )
     if token:
         return token
     here = os.path.dirname(os.path.abspath(__file__))

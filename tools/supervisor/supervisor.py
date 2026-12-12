@@ -57,7 +57,7 @@ TAIL_WINDOW = 64 * 1024         # first window when collecting the last N lines
 TAIL_WINDOW_MAX = 16 * 1024 * 1024  # ceiling: a huge -n returns what fits
 STREAM_MAX = 16                 # concurrent log streams per daemon
 PORT_BASE = 7910           # 7900 is the dev/test port, instances start above it
-TOKEN_ENV = "SUPERVISOR_TOKEN"
+TOKEN_ENV = US_TOKEN 
 STREAM_SLOTS = threading.BoundedSemaphore(STREAM_MAX)
 
 
@@ -1922,7 +1922,7 @@ def make_handler(sup, token):
         def do_PATCH(self):
             if not self._authed():
                 return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
             parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
             body = self._body()
             try:
@@ -2129,7 +2129,7 @@ def make_handler(sup, token):
                 tok = qs.get("token", [""])[0]
                 if not (tok and hmac.compare_digest(tok, token)):
                     return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
                 try:
                     port = sup.resolve(urllib.parse.unquote(
                         path[len("/ws/"):]))["port"]
@@ -2138,7 +2138,7 @@ def make_handler(sup, token):
                 return self._ws_terminal(port, qs)
             if not self._authed():
                 return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
             qs = urllib.parse.parse_qs(parsed.query)
             parts = path.strip("/").split("/")
             try:
@@ -2219,7 +2219,7 @@ def make_handler(sup, token):
         def do_POST(self):
             if not self._authed():
                 return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
             parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
             body = self._body()
             try:
@@ -2285,7 +2285,7 @@ def make_handler(sup, token):
         def do_DELETE(self):
             if not self._authed():
                 return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
             parsed = urllib.parse.urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2355,7 +2355,7 @@ def make_handler(sup, token):
         def do_PUT(self):
             if not self._authed():
                 return self._send(401, error_payload(
-                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN 或 SUPERVISOR_TOKEN"))
+                401, "unauthorized", hint="检查 --token/--token-file、US_TOKEN"))
             parsed = urllib.parse.urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             qs = urllib.parse.parse_qs(parsed.query)

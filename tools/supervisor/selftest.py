@@ -466,7 +466,7 @@ def main():
         # the bug where a published release tree changed which token `us`
         # picked and the customer's flow died with 401.
         env = os.environ.copy()
-        for key in ("US_TOKEN", "SUPERVISOR_TOKEN", "US_TOKEN_FILE"):
+        for key in ("US_TOKEN", "US_TOKEN_FILE"):
             env.pop(key, None)
         cli = subprocess.run(
             [sys.executable, US, "--url", "http://127.0.0.1:%d" % args.daemon_port,
