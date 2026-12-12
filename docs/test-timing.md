@@ -6,7 +6,8 @@
 | 测试 | 环境 | 实测 | 备注 |
 |---|---|---|---|
 | `tools/us_selftest.py --probe` | Windows，mock 云 API + 临时 `US_HOME` | 3.27 s（PASS，23 checks，2026-12-12） | 客户 CLI 契约层自测；含 `auth --logout`；无真实云、supervisor 或 guest 依赖 |
-| `tools/us_adapter_selftest.py --probe` | Windows，CLI → adapter → mock supervisor | 2.11 s（PASS，6 checks，2026-12-12） | 本地最小 adapter 端到端自测；无真实 supervisor 或 guest 依赖 |
+| `tools/us_adapter_selftest.py --probe` | Windows，CLI → adapter → mock supervisor | 2.09 s（PASS，8 checks，2026-12-12） | 本地最小 adapter 端到端自测；含 `/SKILL.md` 直接 URL GET/PUT；无真实 supervisor 或 guest 依赖 |
+| `tools/publish-TEST.py --probe` | Windows，mock Skill URL 端点 | 2.3 s（PASS，20 checks，2026-12-12） | 验证快照、回滚和 Skill MD 直接 URL 发布 |
 | `tools/supervisor/selftest.py`（默认 fast） | Windows，独立测试 release + 7912 daemon，单实例 | 14.8 s（PASS，2026-12-11，含 volume PUT/archive/DELETE 新增 8 项）；历史 12.3 s / 12.0 s / 9.1 s / 17.5 s | 2026-12-09 加入卷级只读 API 与 `tail`/SSE 检查（游标、reset、tail 尾行、追加跟随、流中删卷，约 3 s）；此前已有 `unit_checks`、`volume rm` 防呆；分段 daemon 2.5 s、实例约 9 s、清理 12 s |
 | `tools/supervisor/selftest.py --full` | 同上，两实例并行 + 一次 ssh | 18.0 s（PASS，2026-12-09）；历史 17.2 s / 14.2 s / 26.1 s | 在 fast 基础上加 guest 侧 `/run` 隔离、`/persist` 写入、hostfs 拒绝、statfs/inode/uptime/uname，以及卷级与实例级浏览器/`us tail` 对照；本次分段：guest 13.0 s、清理 18.0 s（累计时间） |
 | `tools/supervisor/selftest.py --probe`（2026-12-11） | Windows，7912 daemon，`release.test` 树，独立 data-root | 140.5 s 后在最后的 `prune --yes` 处 `TimeoutError`；前置检查全过（unit 1.1 s、daemon up 3.7 s、instances up 12.8 s、guest checks 14.1 s） | `us discovers the data-root token without --token`、`start` 无 pid、默认 inspect 无临时字段、显式 `fields=pid,rootfs` 可取均 PASS；末尾超时对应已登记的 safe-delete 批量清理钩子问题，不是本次改动 |

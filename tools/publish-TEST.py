@@ -46,7 +46,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import urllib.error
+import urllib.request
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +61,7 @@ BUNDLE_NAMES = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
 HOST_PREFIXES = ("rvvm_", "vp_")
 EXE_SUFFIXES = {".exe", ""}
 SNAPSHOT_PREFIX = "userland_vm-"
+DEFAULT_SKILL_URL = "http://127.0.0.1:8800/SKILL.md"
 CLIENT_TOOL_NAMES = ("us.py", "us_adapter.py", "us.cmd", "us")
 
 
@@ -564,9 +569,11 @@ def snapshot_is_dirty(snapshot):
     return bool(manifest.get("git_dirty"))
 
 
-def set_current(dest, version, move_latest=True):
+def set_current(dest, version, move_latest=True, skill_url=None):
     dest.mkdir(parents=True, exist_ok=True)
     data = {"env": "TEST", "version": version, "updated_at": now_iso()}
+    if skill_url:
+        data["skill_url"] = skill_url
     tmp = dest / "current.json.tmp"
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(str(tmp), str(dest / "current.json"))
@@ -579,6 +586,71 @@ def list_versions(dest):
         return []
     return sorted(p.name for p in dest.iterdir()
                   if p.is_dir() and not p.name.startswith(".") and p.name != "latest")
+
+
+class SkillPublishError(Exception):
+    pass
+
+
+class SkillEndpointHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_PUT(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        self.server.skill_body = self.rfile.read(size) if size else b""
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        body = getattr(self.server, "skill_body", b"")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def publish_skill_md(url, version):
+    """PUT the single customer Skill MD to a direct URL, then GET to verify."""
+    if not url:
+        return None
+    src = REPO / "skills" / "userland-vm" / "SKILL.md"
+    if not src.is_file():
+        raise SkillPublishError("customer skill missing: %s" % src)
+    body = src.read_bytes()
+
+    def request(method, data=None):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("X-Skill-Name", "userland-vm")
+        req.add_header("X-Skill-Version", version)
+        if method == "PUT":
+            req.add_header("Content-Type", "text/markdown; charset=utf-8")
+        return urllib.request.urlopen(req, timeout=30)
+
+    try:
+        with request("PUT", body) as response:
+            if response.status >= 300:
+                raise SkillPublishError(
+                    "PUT %s returned HTTP %d" % (url, response.status))
+    except urllib.error.HTTPError as e:
+        raise SkillPublishError("PUT %s failed: HTTP %d" % (url, e.code))
+    except urllib.error.URLError as e:
+        raise SkillPublishError("PUT %s failed: %s" % (url, e.reason))
+
+    try:
+        with request("GET") as response:
+            fetched = response.read()
+    except urllib.error.HTTPError as e:
+        raise SkillPublishError("GET %s failed: HTTP %d" % (url, e.code))
+    except urllib.error.URLError as e:
+        raise SkillPublishError("GET %s failed: %s" % (url, e.reason))
+    if fetched != body:
+        raise SkillPublishError("GET %s content mismatch" % url)
+    return url
 
 
 def check(name, ok, detail=None):
@@ -643,6 +715,24 @@ def probe():
         expect("probe: skills collected",
                any(r.startswith("skills/") for r in rels) == has_skill)
 
+        skill_url = None
+        endpoint = ThreadingHTTPServer(("127.0.0.1", 0), SkillEndpointHandler)
+        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+        thread.start()
+        try:
+            skill_url = "http://127.0.0.1:%d/SKILL.md" % endpoint.server_port
+            published = publish_skill_md(skill_url, "v0.0-probe")
+            expect("probe: skill md published to URL",
+                   published == skill_url and
+                   endpoint.skill_body ==
+                   (REPO / "skills" / "userland-vm" / "SKILL.md").read_bytes())
+            skill_url = published
+        except SkillPublishError as e:
+            expect("probe: skill md published to URL", False, str(e))
+        finally:
+            endpoint.shutdown()
+            endpoint.server_close()
+
         rf_tmp = root / "rf"
         materialize_rootfs(bundle, rf_tmp)
         expect("probe: default rootfs materialized",
@@ -655,8 +745,10 @@ def probe():
         write_snapshot(snap, entries, build_manifest(v1, "override", src, entries))
         ok, errors = verify_snapshot(snap)
         expect("probe: fresh snapshot verifies", ok, errors)
-        set_current(dest, v1)
+        set_current(dest, v1, skill_url=skill_url)
         expect("probe: current set", read_current(dest)["version"] == v1)
+        expect("probe: current records skill url",
+               read_current(dest).get("skill_url") == skill_url)
         expect("probe: list finds snapshot", snapshot_name(v1) in list_versions(dest))
         latest = dest / "latest"
         expect("probe: latest pointer created",
@@ -718,8 +810,16 @@ def publish(args):
     ok, errors = verify_snapshot(snapshot)
     if not ok:
         die("snapshot failed verification: %s" % "; ".join(errors))
+
+    skill_url = None
+    if args.skill_url and not args.no_skill_upload:
+        try:
+            skill_url = publish_skill_md(args.skill_url, version)
+        except SkillPublishError as e:
+            die("skill URL publish failed: %s" % e)
+
     dirty = bool(manifest.get("git_dirty"))
-    set_current(dest, version, move_latest=not dirty)
+    set_current(dest, version, move_latest=not dirty, skill_url=skill_url)
     if dirty:
         print("[PUBLISH] warning: git tree dirty; current.json updated but "
               "latest left pointing at the previous snapshot")
@@ -729,6 +829,8 @@ def publish(args):
           (version, len(manifest["files"]), total))
     print("[PUBLISH] snapshot: %s" % snapshot)
     print("[PUBLISH] current:  %s -> %s" % (dest / "current.json", version))
+    if skill_url:
+        print("[PUBLISH] skill:    %s" % skill_url)
     return 0
 
 
@@ -746,6 +848,12 @@ def main():
     parser.add_argument("--make", help="make executable (auto-detected by default)")
     parser.add_argument("--no-build", action="store_true", help="skip build, publish existing tree")
     parser.add_argument("--replace", action="store_true", help="overwrite an existing snapshot")
+    parser.add_argument("--skill-url", default=os.environ.get(
+        "US_SKILL_URL", DEFAULT_SKILL_URL),
+        help="PUT the customer Skill MD to this direct URL "
+             "(default http://127.0.0.1:8800/SKILL.md)")
+    parser.add_argument("--no-skill-upload", action="store_true",
+                        help="skip uploading the Skill MD to the URL endpoint")
     args = parser.parse_args()
 
     if args.probe:

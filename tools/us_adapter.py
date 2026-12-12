@@ -192,6 +192,30 @@ def make_handler():
         def volume_path(self, name, suffix=""):
             return "/api/volumes/" + urllib.parse.quote(name, safe="") + suffix
 
+        def current_skill(self):
+            body = getattr(self.server, "skill_body", b"")
+            if body:
+                return body
+            path = ROOT / "skills" / "userland-vm" / "SKILL.md"
+            return path.read_bytes() if path.is_file() else b""
+
+        def send_skill(self):
+            body = self.current_skill()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("X-Request-ID", self.rid())
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def receive_skill(self):
+            body = self.raw_body()
+            self.server.skill_body = body
+            self.send_response(200)
+            self.send_header("X-Request-ID", self.rid())
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def dispatch(self, method):
             self.command_name = "request"
             self.rid_value = None
@@ -205,6 +229,11 @@ def make_handler():
                         return self.ok("auth", {"status": "logged_in"})
                     raise ProxyError(401, "AUTH_EXPIRED",
                                      "token rejected", "use the configured token")
+                if path == "/SKILL.md":
+                    if method == "GET":
+                        return self.send_skill()
+                    if method == "PUT":
+                        return self.receive_skill()
                 self.authed()
 
                 if path == "/v1/health" and method == "GET":
@@ -413,6 +442,7 @@ class CloudAdapter(ThreadingHTTPServer):
         self.supervisor_url = supervisor_url.rstrip("/")
         self.supervisor_token = supervisor_token
         self.cloud_token = cloud_token
+        self.skill_body = b""
 
 
 def main():

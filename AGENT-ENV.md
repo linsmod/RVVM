@@ -80,7 +80,7 @@ python tools/supervisor/us.py doctor
 ## 技能
 
 - 内部工具副本：`skills/userland-vm/SKILL.md`；harness 副本：`C:\Users\linswin\.agents\skills\userland-vm\SKILL.md`，两份保持一致。
-- 客户 Skill：`skills/us/SKILL.md`，只用 `us` 语法，随 TEST 快照发布给客户。
+- `userland-vm` 同时是唯一客户 Skill：客户路径用 `us`，维护者路径才用 supervisor/ssh；随 TEST 快照发布，并可通过 `http://<host>/SKILL.md` 直接访问。
 
 ## 已知环境坑
 

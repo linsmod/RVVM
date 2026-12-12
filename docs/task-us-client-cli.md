@@ -4,7 +4,7 @@
 
 ## 本轮范围
 
-- 做：客户 CLI、最小本地 adapter、客户 Skill `skills/us/SKILL.md`、`tools/us` / `tools/us.cmd` wrapper、`us auth --logout`、发布白名单、两套 selftest、索引登记。
+- 做：客户 CLI、最小本地 adapter、唯一客户 Skill `skills/userland-vm/SKILL.md`、`tools/us` / `tools/us.cmd` wrapper、`us auth --logout`、发布白名单、两套 selftest、索引登记。
 - 边界：云 API 默认 `http://127.0.0.1:8800`，cloud token 默认 `sk-test`；adapter 不做 tenant/project，只映射到一个本地 supervisor。
 - 不做：多租户服务、登录自动刷新、`rm --purge` 权限约束。
 - 不改：`tools/supervisor/us.py`、`tools/supervisor/supervisor.py`、RVVM C 源码。
@@ -17,7 +17,7 @@
 | 计划 | `docs/todo-us-client-cli.md` |
 | 客户 CLI | `tools/us.py` |
 | 直接命令入口 | `tools/us`（POSIX）、`tools/us.cmd`（Windows） |
-| 客户 Skill | `skills/us/SKILL.md` |
+| 客户 Skill | `skills/userland-vm/SKILL.md`（唯一 Skill，客户路径用 `us`） |
 | CLI 契约自测 | `tools/us_selftest.py` |
 | 本地云 adapter | `tools/us_adapter.py` |
 | adapter 端到端自测 | `tools/us_adapter_selftest.py` |
@@ -159,7 +159,7 @@ python tools/publish-TEST.py --probe
 7. 非 `--json` 输出不含信封。
 8. `us auth --logout` 删除 token 文件。
 
-2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py tools/publish-TEST.py` 通过；`python tools/us_selftest.py --probe` **PASS: 23 checks (3.27s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 6 checks (2.11s)**；`python tools/publish-TEST.py --probe` **0 failure(s)**（含 `tools/us.py`、`tools/us_adapter.py`、wrapper 与 `skills/us/SKILL.md` 收集检查）。无真实云、supervisor 或 guest 依赖。
+2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py tools/publish-TEST.py` 通过；`python tools/us_selftest.py --probe` **PASS: 23 checks (3.33s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 8 checks (2.09s)**；`python tools/publish-TEST.py --probe` **0 failure(s)**（含 `tools/us.py`、`tools/us_adapter.py`、wrapper、唯一 Skill 与直接 `http://<host>/SKILL.md` 发布检查）。无真实云、supervisor 或 guest 依赖。
 
 首次运行曾 5/22 failed：测试顺序把 `list` 放在 `auth` 前，且 mock 的卷 raw 路由层级写错；两处已修后复测全绿。adapter 自测首跑因参数解析未接 `--probe` 失败，已修后复测全绿。
 
@@ -168,8 +168,8 @@ python tools/publish-TEST.py --probe
 - 若中断在 CLI 实现：先跑 `./tools/us --help`（POSIX）或 `python tools/us.py --help`，确认公开帮助只含业务参数。
 - 若中断在 CLI 契约：先跑 `python tools/us_selftest.py --probe`；失败项按上面 8 条逐个定位。
 - 若中断在 adapter：先跑 `python tools/us_adapter_selftest.py --probe`，它验证 CLI → adapter → mock supervisor。
-- 若中断在发布：先跑 `python tools/publish-TEST.py --probe`，确认 client CLI、adapter、wrapper 和 `skills/us/SKILL.md` 都被收集。
-- 客户 Skill 在 `skills/us/SKILL.md`；发布包内应使用 `us ...` 语法，不再写内部 `tools/supervisor/us.py`。
+- 若中断在发布：先跑 `python tools/publish-TEST.py --probe`，确认 client CLI、adapter、wrapper、唯一 Skill 和直接 `http://<host>/SKILL.md` 发布都被覆盖。
+- 客户 Skill 在 `skills/userland-vm/SKILL.md`；客户路径用 `us ...`，内部 `tools/supervisor/us.py` 只保留给维护/调试章节。
 
 ## 未解决 / 下一步
 

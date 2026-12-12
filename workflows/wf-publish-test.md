@@ -8,7 +8,7 @@
 - 发布对象是 Win32 包：host exe + `bundle/{rootfs,system,apps}.tar.gz` + `guest-sdk`
   + `tools/supervisor/`（daemon/CLI/web，必须随修复一起交付给客户）
   + `tools/us.py`、`tools/us_adapter.py`、`tools/us` / `tools/us.cmd`（客户 CLI、最小 adapter 与直接命令入口）
-  + `skills/`（客户 Skill `us` 与内部 Skill `userland-vm`）。
+  + `skills/`（唯一客户 Skill `userland-vm`）。
 - 目标是本机 `dist/TEST/`，**不做** GitHub Release / 签名 / 外部渠道分发。
 
 不适用：Android APK / VirtPass SDK 发布；只编译请走 `wf-build-and-test-win32.md`。
@@ -31,6 +31,7 @@
 | latest 指针 | `dist/TEST/latest` → 当前快照（symlink，Windows 无权限时退化为 junction）；publish/rollback 时自动刷新，`--verify latest` 可用。**脏树快照不移动 latest**（`git_dirty` 时告警，`current.json` 照常更新） |
 | qcmd CLI | `C:\Users\linswin\.local\bin\qcmd.cmd` |
 | 托盘执行日志 | `%APPDATA%\quickcmd\logs\exec-*.log` |
+| Skill URL | 直接 `http://<host>/SKILL.md`；默认 `http://127.0.0.1:8800/SKILL.md`，用 `--skill-url` 或 `US_SKILL_URL` 覆盖 |
 
 ## 命令
 
@@ -46,9 +47,13 @@ qcmd exec --workdir H:\github_repos\RVVM --title "publish-TEST sdk-gen" --captur
 qcmd exec --workdir H:\github_repos\RVVM --title "publish-TEST run" --capture-logs -- `
   "python tools\publish-TEST.py"
 
-# 2'. 有实例占用时只发布现有构建树
+# 2'. 有实例占用时只发布现有构建树，并把 Skill MD 直接上传到 URL 端点
 qcmd exec --workdir H:\github_repos\RVVM --title "publish-TEST run" --capture-logs -- `
-  "python tools\publish-TEST.py --no-build"
+  "python tools\publish-TEST.py --no-build --skill-url http://<host>/SKILL.md"
+
+# 2''. 不上传到 URL 端点时加 --no-skill-upload（本地快照仍含 skills/userland-vm/SKILL.md）
+qcmd exec --workdir H:\github_repos\RVVM --title "publish-TEST run" --capture-logs -- `
+  "python tools\publish-TEST.py --no-build --no-skill-upload"
 
 # 3. 校验 / 列表 / 回滚
 python tools/publish-TEST.py --verify <version>
@@ -83,6 +88,7 @@ for ($i=0; $i -lt 180; $i++) {
 - 快照默认不可覆盖：同名版本第二次发布会拒绝，除非 `--replace`。
 - 回滚只改 `current.json`，不删任何旧快照；`--list` 用 `*` 标出当前版本。
 - 发布后要独立跑一次 `--verify`，不要只看发布命令自己的输出。
+- Skill MD 通过 HTTP PUT 上传到直接的 `http://<host>/SKILL.md`，发布脚本随后 GET 回读校验；`current.json.skill_url` 记录实际 URL。真实上传到非本地端点属于外发项目内容，执行前确认 URL 归属与权限。
 - **同步本地技能副本（必须）**：本次发布若改动了 `tools/supervisor/`（`us.py` / `supervisor.py` / `selftest.py` 的命令、API 或行为），先更新 `skills/userland-vm/SKILL.md`，再同步到本机用户技能目录：
   `cp skills/userland-vm/SKILL.md "$USERPROFILE/.agents/skills/userland-vm/SKILL.md"`（Windows 下 `%USERPROFILE%\.agents\skills\userland-vm\SKILL.md`）。快照里的 skills/ 只服务发布出去的副本；本机 agent 实际加载的是 `~/.agents` 那份，两边必须一致。
 

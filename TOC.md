@@ -179,6 +179,5 @@
 
 | 文件 | 用途 |
 |---|---|
-| `skills/userland-vm/SKILL.md` | 内部工具：起/用/收 userland VM、supervisor CLI 与 ssh 配方、已知坑 |
-| `skills/us/SKILL.md` | 客户 Skill：只用 `us` 完成登录、实例、日志、数据卷与自动化 JSON 操作 |
+| `skills/userland-vm/SKILL.md` | 唯一 Skill：客户路径用 `us` 操作实例/日志/卷，维护者路径保留 supervisor/ssh 调试配方 |
 | `C:\Users\linswin\.agents\skills\userland-vm\SKILL.md` | harness 加载副本；须与仓库副本一致 |

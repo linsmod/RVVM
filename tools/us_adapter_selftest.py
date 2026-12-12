@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -181,6 +182,20 @@ def main():
             check("adapter auth mapping", proc.returncode == 3 and
                   data["error"]["code"] == "AUTH_EXPIRED",
                   json.dumps(data))
+
+            base = "http://127.0.0.1:%d" % adapter.server_port
+            with urllib.request.urlopen(base + "/SKILL.md") as response:
+                served = response.read()
+            expected = (ROOT / "skills" / "userland-vm" / "SKILL.md").read_bytes()
+            check("skill md direct URL", served == expected)
+
+            probe_md = b"# skill probe\n"
+            request = urllib.request.Request(
+                base + "/SKILL.md", data=probe_md, method="PUT")
+            with urllib.request.urlopen(request) as response:
+                response.read()
+            with urllib.request.urlopen(base + "/SKILL.md") as response:
+                check("skill md URL update", response.read() == probe_md)
     finally:
         adapter.shutdown()
         supervisor.shutdown()
