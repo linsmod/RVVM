@@ -5,7 +5,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Quickcmd = "C:\Users\linswin\Documents\quickcmd\traycmd\dist\quickcmd.exe"
+# qcmd is the stable entry on PATH (deploy.py repoints it at the newest
+# release); the old hardcoded dist\quickcmd.exe path goes stale on upgrade.
+$Quickcmd = (Get-Command qcmd -ErrorAction Stop).Source
 $ShortId = "7aec2859"
 $Port = 7911
 
@@ -43,7 +45,7 @@ if ($Action -eq "stop") {
 }
 
 if (-not (Test-Path $Quickcmd)) {
-  throw "quickcmd.exe not found at $Quickcmd"
+  throw "qcmd not found on PATH (resolved: $Quickcmd)"
 }
 & $Quickcmd run-job $ShortId
 
