@@ -377,6 +377,13 @@ def main():
             check("human output has no envelope",
                   proc.returncode == 0 and not decode(proc).startswith("{"),
                   decode(proc))
+
+            proc = run_cli(env, ["--json", "auth", "--logout"])
+            payload = parse_json(proc)
+            check("logout", proc.returncode == 0 and
+                  payload["data"].get("status") == "logged_out" and
+                  not token_file.exists(),
+                  decode(proc) + proc.stderr.decode("utf-8", "replace"))
     finally:
         server.shutdown()
         server.server_close()

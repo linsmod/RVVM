@@ -9,8 +9,9 @@
 
 | 脚本 | 内容 | 备注 |
 |---|---|---|
-| `us.py` | 云服务客户 CLI：`auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health` | 默认 `http://127.0.0.1:8800` / `sk-test`；公开帮助只含业务语义；`--json` 固定信封、退出码与 request_id |
-| `us_selftest.py` | mock 云 API 契约自测（22 checks） | `python tools/us_selftest.py --probe`，无真实云/guest 依赖；实测约 3.3 s |
+| `us.py` | 云服务客户 CLI：`auth/list/inspect/start/restart/stop/exec/logs/tail/cat/volume/health`、`auth --logout` | 默认 `http://127.0.0.1:8800` / `sk-test`；公开帮助只含业务语义；`--json` 固定信封、退出码与 request_id |
+| `us` / `us.cmd` | 直接命令入口：POSIX shell / Windows cmd | 把 `tools/` 加入 PATH 后可直接敲 `us ...`；发布包随客户 CLI 一起交付 |
+| `us_selftest.py` | mock 云 API 契约自测（23 checks） | `python tools/us_selftest.py --probe`，无真实云/guest 依赖；实测约 3.3 s |
 | `us_adapter.py` | 单机最小云 API adapter：静态 token，把 `/v1/*` 映射到现有 supervisor API | 默认监听 `127.0.0.1:8800`；`--supervisor-url`/`--supervisor-token` 可覆盖；无租户体系 |
 | `us_adapter_selftest.py` | CLI → adapter → mock supervisor 自测（6 checks） | `python tools/us_adapter_selftest.py --probe`，实测约 2.3 s |
 

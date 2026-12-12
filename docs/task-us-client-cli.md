@@ -4,11 +4,11 @@
 
 ## 本轮范围
 
-- 做：`tools/us.py` 客户 CLI；`tools/us_adapter.py` 单机最小云 API adapter；两套 selftest；索引登记。
+- 做：客户 CLI、最小本地 adapter、客户 Skill `skills/us/SKILL.md`、`tools/us` / `tools/us.cmd` wrapper、`us auth --logout`、发布白名单、两套 selftest、索引登记。
 - 边界：云 API 默认 `http://127.0.0.1:8800`，cloud token 默认 `sk-test`；adapter 不做 tenant/project，只映射到一个本地 supervisor。
-- 不做：多租户服务、客户 Skill 迁移、登录刷新/logout、`rm --purge` 权限约束。
+- 不做：多租户服务、登录自动刷新、`rm --purge` 权限约束。
 - 不改：`tools/supervisor/us.py`、`tools/supervisor/supervisor.py`、RVVM C 源码。
-- 原因：当前只有一两个客户，localhost + 静态 token 足够；先打通客户 CLI → adapter → supervisor。
+- 原因：当前只有一两个客户，localhost + 静态 token 足够；客户更新 Skill 后应能自助完成实例、日志和卷操作。
 
 ## 关键路径
 
@@ -16,9 +16,12 @@
 |---|---|
 | 计划 | `docs/todo-us-client-cli.md` |
 | 客户 CLI | `tools/us.py` |
+| 直接命令入口 | `tools/us`（POSIX）、`tools/us.cmd`（Windows） |
+| 客户 Skill | `skills/us/SKILL.md` |
 | CLI 契约自测 | `tools/us_selftest.py` |
 | 本地云 adapter | `tools/us_adapter.py` |
 | adapter 端到端自测 | `tools/us_adapter_selftest.py` |
+| 发布白名单 | `tools/publish-TEST.py` |
 | 总索引 | `TOC.md` |
 | 内部工具 | `tools/supervisor/us.py`（保持原样） |
 
@@ -135,12 +138,14 @@ us health
 - 配置文件：`<US_HOME>/config.json`，键 `api_url`。
 - 默认：`US_API_URL=http://127.0.0.1:8800`；无 token 文件且无 `US_TOKEN` 时默认 `sk-test`（服务端仍可拒绝）。
 - 环境变量：`US_API_URL` 覆盖配置文件；`US_TOKEN` 覆盖 token 文件，用于 CI。
-- `us auth` 交互式提示（不回显）；`us auth <TOKEN>` 非交互式。是否接受 `sk-test` 由服务端决定。
+- `us auth` 交互式提示（不回显）；`us auth <TOKEN>` 非交互式；`us auth --logout` 删除本地 token 文件。是否接受 `sk-test` 由服务端决定。
 
 ## 验证
 
 ```powershell
 python tools/us_selftest.py --probe
+python tools/us_adapter_selftest.py --probe
+python tools/publish-TEST.py --probe
 ```
 
 自测启动本地 mock 云 API，使用独立临时 `US_HOME`，覆盖：
@@ -152,17 +157,19 @@ python tools/us_selftest.py --probe
 5. `exec` 的远程退出码进 `data.exit`，CLI 退出 0。
 6. `volume put/get/delete` 原始字节路径。
 7. 非 `--json` 输出不含信封。
+8. `us auth --logout` 删除 token 文件。
 
-2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py` 通过；`python tools/us_selftest.py --probe` **PASS: 22 checks (3.28s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 6 checks (2.27s)**。无真实云、supervisor 或 guest 依赖。
+2026-12-12 实测：`python -m py_compile tools/us.py tools/us_adapter.py tools/us_selftest.py tools/us_adapter_selftest.py tools/publish-TEST.py` 通过；`python tools/us_selftest.py --probe` **PASS: 23 checks (3.27s)**；`python tools/us_adapter_selftest.py --probe` **PASS: 6 checks (2.11s)**；`python tools/publish-TEST.py --probe` **0 failure(s)**（含 `tools/us.py`、`tools/us_adapter.py`、wrapper 与 `skills/us/SKILL.md` 收集检查）。无真实云、supervisor 或 guest 依赖。
 
 首次运行曾 5/22 failed：测试顺序把 `list` 放在 `auth` 前，且 mock 的卷 raw 路由层级写错；两处已修后复测全绿。adapter 自测首跑因参数解析未接 `--probe` 失败，已修后复测全绿。
 
 ## 恢复点
 
-- 若中断在 CLI 实现：先跑 `python tools/us.py --help`，确认公开帮助只含业务参数。
-- 若中断在 CLI 契约：先跑 `python tools/us_selftest.py --probe`；失败项按上面 7 条逐个定位。
+- 若中断在 CLI 实现：先跑 `./tools/us --help`（POSIX）或 `python tools/us.py --help`，确认公开帮助只含业务参数。
+- 若中断在 CLI 契约：先跑 `python tools/us_selftest.py --probe`；失败项按上面 8 条逐个定位。
 - 若中断在 adapter：先跑 `python tools/us_adapter_selftest.py --probe`，它验证 CLI → adapter → mock supervisor。
-- `tools/us.py`、`tools/us_adapter.py` 和两份 selftest 已登记到 `TOC.md` 与 `tools/INDEX.md`。
+- 若中断在发布：先跑 `python tools/publish-TEST.py --probe`，确认 client CLI、adapter、wrapper 和 `skills/us/SKILL.md` 都被收集。
+- 客户 Skill 在 `skills/us/SKILL.md`；发布包内应使用 `us ...` 语法，不再写内部 `tools/supervisor/us.py`。
 
 ## 未解决 / 下一步
 
@@ -170,4 +177,4 @@ python tools/us_selftest.py --probe
 - adapter 目前是单机静态 token，无租户、审计和权限点；一两个客户够用，多客户时需要另做服务端。
 - `request_id` 已贯穿 CLI 和 adapter；supervisor 侧只透传 header，尚未做日志检索。
 - 尚未在真实 supervisor 上跑 CLI → adapter 全链路；adapter 自测只覆盖 mock supervisor。
-- 客户 Skill 未迁移；登录刷新/logout、`rm --purge` 权限约束和 `tail -f` 真实 SSE 流仍未完成。
+- 登录自动刷新、`rm --purge` 权限约束和 `tail -f` 真实 SSE 流仍未完成。

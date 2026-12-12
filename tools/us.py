@@ -3,7 +3,7 @@
 
 Public commands (use --json for automation):
 
-    us auth [TOKEN]
+    us auth [TOKEN] | --logout
     us list
     us inspect <ref> [FIELD ...]
     us start NAME [--data NAME]
@@ -384,6 +384,12 @@ def client():
 
 
 def cmd_auth(args):
+    if args and args[0] in ("--logout", "logout"):
+        try:
+            token_path().unlink()
+        except OSError:
+            pass
+        return {"status": "logged_out"}
     p = Parser(prog="us auth", add_help=False)
     p.add_argument("token", nargs="?")
     a = p.parse_args(args)

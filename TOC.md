@@ -93,6 +93,7 @@
 | `tools/us_selftest.py` | mock 云 API 契约自测：信封、错误映射、退出码、卷原始字节路径 |
 | `tools/us_adapter.py` | 单机最小云 API adapter：静态 token，把 `/v1/*` 映射到 supervisor API，统一信封与 request_id |
 | `tools/us_adapter_selftest.py` | CLI → adapter → mock supervisor 端到端自测 |
+| `tools/us` / `tools/us.cmd` | 直接命令入口：POSIX shell / Windows cmd 调用 `tools/us.py` |
 
 ### 构建入口与沙箱辅助
 
@@ -178,5 +179,6 @@
 
 | 文件 | 用途 |
 |---|---|
-| `skills/userland-vm/SKILL.md` | 起/用/收 userland VM、`us` 与 ssh 配方、已知坑 |
+| `skills/userland-vm/SKILL.md` | 内部工具：起/用/收 userland VM、supervisor CLI 与 ssh 配方、已知坑 |
+| `skills/us/SKILL.md` | 客户 Skill：只用 `us` 完成登录、实例、日志、数据卷与自动化 JSON 操作 |
 | `C:\Users\linswin\.agents\skills\userland-vm\SKILL.md` | harness 加载副本；须与仓库副本一致 |

@@ -79,9 +79,8 @@ python tools/supervisor/us.py doctor
 
 ## 技能
 
-- 仓库副本：`skills/userland-vm/SKILL.md`。
-- harness 副本：`C:\Users\linswin\.agents\skills\userland-vm\SKILL.md`。
-- 两份内容保持一致；改 supervisor 行为或命令时必须同步。
+- 内部工具副本：`skills/userland-vm/SKILL.md`；harness 副本：`C:\Users\linswin\.agents\skills\userland-vm\SKILL.md`，两份保持一致。
+- 客户 Skill：`skills/us/SKILL.md`，只用 `us` 语法，随 TEST 快照发布给客户。
 
 ## 已知环境坑
 

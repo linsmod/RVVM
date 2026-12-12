@@ -57,6 +57,7 @@ BUNDLE_NAMES = ("rootfs.tar.gz", "system.tar.gz", "apps.tar.gz")
 HOST_PREFIXES = ("rvvm_", "vp_")
 EXE_SUFFIXES = {".exe", ""}
 SNAPSHOT_PREFIX = "userland_vm-"
+CLIENT_TOOL_NAMES = ("us.py", "us_adapter.py", "us.cmd", "us")
 
 
 def snapshot_name(version):
@@ -409,6 +410,14 @@ def collect_entries(build_dir):
         if path.is_file() and path.suffix.lower() in sup_suffixes:
             entries.append(("tools/supervisor/" + path.relative_to(sup).as_posix(), path))
 
+    # Customer CLI and its local adapter are shipped tools. The wrappers let
+    # customers type `us` once tools/ is on PATH; the adapter is the local
+    # cloud endpoint that maps /v1/* onto the supervisor API.
+    for name in CLIENT_TOOL_NAMES:
+        path = HERE / name
+        if path.is_file():
+            entries.append(("tools/" + name, path))
+
     # Agent skills shipped next to the tools they document (e.g. the
     # userland-vm skill that drives the supervisor daemon).
     skill_root = REPO / "skills"
@@ -627,6 +636,9 @@ def probe():
                "tools/supervisor/supervisor.py" in rels and
                "tools/supervisor/us.py" in rels and
                "tools/supervisor/web/app.js" in rels)
+        expect("probe: client CLI and adapter collected",
+               "tools/us.py" in rels and "tools/us_adapter.py" in rels and
+               "tools/us.cmd" in rels and "tools/us" in rels)
         has_skill = (REPO / "skills").is_dir()
         expect("probe: skills collected",
                any(r.startswith("skills/") for r in rels) == has_skill)
