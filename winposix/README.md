@@ -15,7 +15,7 @@ twice. This is one translation, tested once.
 | Area | Provides | Notes |
 |---|---|---|
 | Sockets | `socket()`, `socketpair()`, `bind()`, `listen()`, `accept()`, `connect()`, `send/recv`, `sendto/recvfrom`, `setsockopt`, `shutdown`, `poll`-style readiness | WinSock 2 underneath; sockets get ordinary CRT fd numbers so one fd table holds files and sockets together |
-| Files | `open()/openat()`, `read()/write()`, `pread()/pwrite()`, `close()`, `dup()/dup2()`, `fcntl()`, `stat()/fstat()/lstat()`, `*at()` family, `mkdirat()`, `unlinkat()`, `symlink()/link()`, `readdir()/getdents64` | on Win32 handles; `*at()` resolves `dirfd` through `GetFinalPathNameByHandle` |
+| Files | `open()/openat()`, `read()/write()`, `pread()/pwrite()`, `close()`, `dup()/dup2()`, `fcntl()`, `stat()/fstat()/lstat()`, `*at()` family, `mkdirat()`, `unlinkat()`, `symlink()/link()`, `readdir()/getdents64` (also through `syscall(SYS_getdents64)`) | on Win32 handles; `*at()` resolves `dirfd` through `GetFinalPathNameByHandle` |
 | Memory | `mmap()`/`munmap()`/`mprotect()`/`madvise()` | anonymous via `VirtualAlloc`, file-backed via `CreateFileMapping` + `MapViewOfFileEx` |
 | Polling | `poll()`, `select()`, `epoll_create1()/epoll_ctl()/epoll_wait()` | epoll is emulated over `poll()` |
 | Threads | `wp_thread_create/join/detach`, `wp_thread_interrupt_syscall`, `wp_futex_wait/wake`, `wp_event_t`, `wp_sleep_ns/ms`, `wp_uptime_ms` | `CreateThread` + one auto-reset event per futex waiter; no CRT-per-thread init (see below) |

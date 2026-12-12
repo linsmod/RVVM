@@ -66,5 +66,9 @@ long    syscall(long number, ...);
 #ifndef SYS_getdents64
 #define SYS_getdents64 217
 #endif
+/* The Win32 walk behind SYS_getdents64. It is a wp_* name rather than a POSIX
+ * one because there is no getdents64() in MinGW; syscall(SYS_getdents64, ...)
+ * forwards to it so callers written for Linux keep one spelling. */
+ssize_t wp_getdents64(int fd, void* out, size_t size);
 
 #endif /* WINPOSIX_UNISTD_H */

@@ -12119,7 +12119,7 @@ static int64_t rvvm_sys_getdents64(int fd, void* dirp, size_t size)
     }
 
     /* SYS_getdents64 is served by the host layer: the native syscall on Linux,
-     * the Win32 directory walk in posix_shim.c elsewhere. The guest structure
+     * the Win32 directory walk in winposix_fs.c elsewhere. The guest structure
      * (struct uapi_linux_dirent64 above) is filled by that layer. */
     int64_t ret = errno_ret(syscall(SYS_getdents64, fd, dirp, size));
     /* A host directory's d_ino is the host's file id (NTFS on Windows), and

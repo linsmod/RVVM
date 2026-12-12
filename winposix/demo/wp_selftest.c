@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -191,10 +192,34 @@ static void stage_files(void)
     CHECK((st.st_mode & 0170000) == 0040000); /* S_IFDIR from the handle */
 
     /* A directory opened through the CRT is refused on Windows; openat() is
-     * the layer's answer, and getdents64 walks it. */
+     * the layer's answer, and getdents64 walks it. Both spellings are
+     * promised: the Linux syscall() form is what an emulator's guest path
+     * calls, so it must not fall through to an ENOSYS stub. */
     fd = openat(AT_FDCWD, dir, O_RDONLY | O_DIRECTORY, 0);
     printf("  info openat(dir) -> %d\n", fd);
     if (fd >= 0) {
+        struct wp_test_dirent64 {
+            uint64_t d_ino;
+            int64_t  d_off;
+            uint16_t d_reclen;
+            uint8_t  d_type;
+            char     d_name[1];
+        };
+        char dbuf[4096];
+        bool saw_hello = false;
+        long n = syscall(SYS_getdents64, fd, dbuf, sizeof(dbuf));
+        CHECK(n > 0);
+        for (long off = 0; n > 0 && off < n; ) {
+            const struct wp_test_dirent64* de = (const void*)(dbuf + off);
+            if (!de->d_reclen) {
+                break;
+            }
+            if (!strcmp(de->d_name, "hello.txt")) {
+                saw_hello = true;
+            }
+            off += de->d_reclen;
+        }
+        CHECK(saw_hello);
         close(fd);
     }
 

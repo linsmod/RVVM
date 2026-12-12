@@ -1,10 +1,13 @@
 /*
- * winposix_shim.c - two kinds of bridges:
+ * winposix_shim.c - three kinds of bridges:
  *
  *  1. wp_* names that winposix/include/sys/socket.h promises but whose
  *     implementation lives in winposix_socket.c under wp_socket_* names.
  *  2. POSIX names MinGW/Winsock does not provide (socketpair/accept4/sendmsg/
  *     recvmsg) and ENOSYS stubs for calls with no Win32 equivalent.
+ *  3. system calls a Linux caller spells through syscall(): the ones Win32
+ *     can answer are dispatched to the wp_* implementation (getdents64 is
+ *     the file-system walk), the rest still fail with ENOSYS.
  *
  * The Winsock-provided spellings (socket/bind/listen/accept/connect/...) are
  * deliberately NOT defined here: defining a global bind() next to Winsock's
@@ -12,6 +15,9 @@
  */
 
 #include <errno.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include "winposix_socket.h"
 
@@ -132,7 +138,8 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags)
 
 /* System V shared memory, ioctl and syscall have no Win32 equivalent; the
  * headers promise an ENOSYS stub so portable callers compile and fail
- * predictably. */
+ * predictably. syscall() is the exception where a Win32 answer exists: the
+ * guest-facing getdents64 walk. */
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/shm.h>
@@ -175,7 +182,22 @@ int ioctl(int fd, unsigned long request, ...)
 
 long syscall(long number, ...)
 {
-    (void)number;
-    errno = ENOSYS;
-    return -1;
+    va_list ap;
+    long long a1 = 0, a2 = 0, a3 = 0;
+
+    va_start(ap, number);
+    a1 = va_arg(ap, long long);
+    a2 = va_arg(ap, long long);
+    a3 = va_arg(ap, long long);
+    va_end(ap);
+
+    switch (number) {
+    case SYS_getdents64:
+        /* The directory walk lives in winposix_fs.c; Linux callers reach it
+         * through syscall(SYS_getdents64, ...) and must keep doing so here. */
+        return (long)wp_getdents64((int)a1, (void*)(uintptr_t)a2, (size_t)a3);
+    default:
+        errno = ENOSYS;
+        return -1;
+    }
 }
