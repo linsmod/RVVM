@@ -13,7 +13,9 @@
 | `us` / `us.cmd` | 直接命令入口：POSIX shell / Windows cmd | 把 `tools/` 加入 PATH 后可直接敲 `us ...`；发布包随客户 CLI 一起交付 |
 | `us_selftest.py` | mock 云 API 契约自测（23 checks） | `python tools/us_selftest.py --probe`，无真实云/guest 依赖；实测约 3.3 s |
 | `us_adapter.py` | 单机最小云 API adapter：静态 token，把 `/v1/*` 映射到现有 supervisor API | 默认监听 `127.0.0.1:8800`；cloud/supervisor 默认同用 `sk-test`，旧 daemon 用 `--supervisor-token`/`US_SUPERVISOR_TOKEN` 覆盖；无租户体系 |
-| `us_adapter_selftest.py` | CLI → adapter → mock supervisor 自测（6 checks） | `python tools/us_adapter_selftest.py --probe`，实测约 2.3 s |
+| `us_adapter_selftest.py` | CLI → adapter → mock supervisor 自测（9 checks） | `python tools/us_adapter_selftest.py --probe`，实测约 2.3 s |
+| `StartService.bat` | dist 根目录的 Windows 运行入口 shim | 只负责 `python tools\start_service.py %*`；实际逻辑在 Python |
+| `start_service.py` | 运行时入口：安装目录定位、dist 校验、启动 supervisor + adapter | 单 token `sk-test`；`--probe` 只校验并打印计划；日志落 dist 根 |
 
 ## 端到端驱动（跑真的 guest，按 run 隔离）
 

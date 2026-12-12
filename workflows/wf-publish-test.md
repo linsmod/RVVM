@@ -2,12 +2,15 @@
 
 把 Win32 构建产物发布成本机可追溯的 TEST 快照（不可变 + 校验和 + 可回滚）。
 
+阶段分层：`Makefile` 只构建到 `BUILDDIR`，`make dist` / `publish-TEST.py` 只组装可安装快照，`StartService.bat` + `tools/start_service.py` 只负责运行时启动；运行入口不参与构建或发布决策。
+
 ## 适用条件
 
 - 需要一个**发布点**而不是再编一次：产物要固定下来、能校验、能回退。
 - 发布对象是 Win32 包：host exe + `bundle/{rootfs,system,apps}.tar.gz` + `guest-sdk`
   + `tools/supervisor/`（daemon/CLI/web，必须随修复一起交付给客户）
   + `tools/us.py`、`tools/us_adapter.py`、`tools/us` / `tools/us.cmd`（客户 CLI、最小 adapter 与直接命令入口）
+  + `StartService.bat`（运行入口 shim）与 `tools/start_service.py`（实际运行逻辑）
   + `skills/`（唯一客户 Skill `userland-vm`）。
 - 目标是本机 `dist/TEST/`，**不做** GitHub Release / 签名 / 外部渠道分发。
 

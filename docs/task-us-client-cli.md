@@ -17,6 +17,7 @@
 | 计划 | `docs/todo-us-client-cli.md` |
 | 客户 CLI | `tools/us.py` |
 | 直接命令入口 | `tools/us`（POSIX）、`tools/us.cmd`（Windows） |
+| dist 运行入口 | `StartService.bat`（shim）、`tools/start_service.py`（实际逻辑） |
 | 客户 Skill | `skills/userland-vm/SKILL.md`（唯一 Skill，客户路径用 `us`） |
 | CLI 契约自测 | `tools/us_selftest.py` |
 | 本地云 adapter | `tools/us_adapter.py` |

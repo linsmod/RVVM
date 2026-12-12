@@ -62,7 +62,8 @@ HOST_PREFIXES = ("rvvm_", "vp_")
 EXE_SUFFIXES = {".exe", ""}
 SNAPSHOT_PREFIX = "userland_vm-"
 DEFAULT_SKILL_URL = "http://127.0.0.1:8800/SKILL.md"
-CLIENT_TOOL_NAMES = ("us.py", "us_adapter.py", "us.cmd", "us")
+CLIENT_TOOL_NAMES = ("us.py", "us_adapter.py", "us.cmd", "us",
+                     "start_service.py")
 
 
 def snapshot_name(version):
@@ -423,6 +424,12 @@ def collect_entries(build_dir):
         if path.is_file():
             entries.append(("tools/" + name, path))
 
+    # Runtime entry point: the .bat is only a shim; tools/start_service.py
+    # owns install-root discovery, validation and daemon startup.
+    launcher = HERE / "StartService.bat"
+    if launcher.is_file():
+        entries.append(("StartService.bat", launcher))
+
     # Agent skills shipped next to the tools they document (e.g. the
     # userland-vm skill that drives the supervisor daemon).
     skill_root = REPO / "skills"
@@ -710,7 +717,9 @@ def probe():
                "tools/supervisor/web/app.js" in rels)
         expect("probe: client CLI and adapter collected",
                "tools/us.py" in rels and "tools/us_adapter.py" in rels and
-               "tools/us.cmd" in rels and "tools/us" in rels)
+               "tools/us.cmd" in rels and "tools/us" in rels and
+               "tools/start_service.py" in rels and
+               "StartService.bat" in rels)
         has_skill = (REPO / "skills").is_dir()
         expect("probe: skills collected",
                any(r.startswith("skills/") for r in rels) == has_skill)

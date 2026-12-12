@@ -16,11 +16,13 @@ description: Use the `us` CLI to manage cloud-backed userland VM instances, comm
 - 发布包的 `tools/` 目录应在 `PATH` 中；否则用 `python tools/us.py ...` 代替下面的 `us ...`。
 - 默认云 API：`http://127.0.0.1:8800`，默认 token：`sk-test`。平台给了其它地址时用 `US_API_URL` 覆盖。
 - 整条客户链路默认只用这一个 `sk-test`：adapter 会把它同时作为 supervisor token。旧 daemon 才需要 `--supervisor-token` 或 `US_SUPERVISOR_TOKEN` 单独指定。
-- 本地部署若 adapter 未启动：确认 supervisor 在 `127.0.0.1:7911`，然后：
+- 本地部署直接运行发行目录中的 `StartService.bat`：
 
 ```powershell
-python tools/us_adapter.py
+.\StartService.bat
 ```
+
+它是 shim，实际逻辑在 `tools/start_service.py`：从自身安装目录定位 release，校验 dist 布局，然后用同一个 `sk-test` 启动 supervisor 和 adapter。
 
 - 登录 / 退出登录：
 

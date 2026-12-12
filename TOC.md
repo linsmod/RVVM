@@ -94,6 +94,8 @@
 | `tools/us_adapter.py` | 单机最小云 API adapter：静态 token，把 `/v1/*` 映射到 supervisor API，统一信封与 request_id |
 | `tools/us_adapter_selftest.py` | CLI → adapter → mock supervisor 端到端自测 |
 | `tools/us` / `tools/us.cmd` | 直接命令入口：POSIX shell / Windows cmd 调用 `tools/us.py` |
+| `tools/StartService.bat` | Windows 运行入口 shim；只转发到 `tools/start_service.py` |
+| `tools/start_service.py` | 运行时入口：从安装目录自动定位 release、校验 dist 布局并启动 supervisor + adapter |
 
 ### 构建入口与沙箱辅助
 
