@@ -152,6 +152,18 @@ def stable_key_paths(data_root):
     return key, key + ".pub"
 
 
+def console_creationflags():
+    """Keep helper processes silent on Windows.
+
+    start_service.py detaches the daemon, so the daemon has no console. A
+    console child spawned from it (ssh, ssh-keygen, ...) would otherwise make
+    Windows allocate a fresh console window - one OpenSSH window per web
+    terminal. CREATE_NO_WINDOW is a host-side detail; it does not touch the
+    guest or the auth path.
+    """
+    return 0x08000000 if os.name == "nt" else 0
+
+
 def ensure_cred_dir(data_root):
     d = stable_cred_dir(data_root)
     os.makedirs(d, exist_ok=True)
@@ -700,12 +712,15 @@ class Supervisor:
             migrate_legacy_file(legacy_pub, pub, "instance ssh public key")
         if not os.path.isfile(key):
             subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q",
-                            "-f", key], check=True)
+                            "-f", key], check=True,
+                           creationflags=console_creationflags())
             log_line("generated instance ssh key %s" % key)
         if not os.path.isfile(pub):
             with open(key, "rb") as fin, open(pub, "wb") as fout:
                 subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", key],
-                               check=True, stdout=fout, stderr=subprocess.DEVNULL)
+                               check=True, stdout=fout,
+                               stderr=subprocess.DEVNULL,
+                               creationflags=console_creationflags())
             log_line("rebuilt instance ssh public key %s" % pub)
         for path in (key, pub):
             try:
@@ -1824,7 +1839,8 @@ class Supervisor:
         argv.append(cmd)
         try:
             p = subprocess.run(argv, capture_output=True,
-                               timeout=EXEC_TIMEOUT_S)
+                               timeout=EXEC_TIMEOUT_S,
+                               creationflags=console_creationflags())
         except subprocess.TimeoutExpired:
             raise ApiError(504, "exec timed out after %ds" % EXEC_TIMEOUT_S)
         except OSError as e:
@@ -1963,7 +1979,8 @@ def make_handler(sup, token):
                 p = subprocess.Popen(argv, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT,
-                                     bufsize=0)
+                                     bufsize=0,
+                                     creationflags=console_creationflags())
             except OSError as e:
                 ws_send(self.connection, ("ssh: %s" % e).encode(), 0x1)
                 return
